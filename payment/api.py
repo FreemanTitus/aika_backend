@@ -52,19 +52,20 @@ def get_subscription_billing_dashboard(request):
         "invoices": list(invoices)
     }
 
-@router.post("/billing/initiate/{plan_id}", response={200: OPayCheckoutResponseOut, 400: dict, 403: dict, 404: dict}, auth=JWTAuth())
+@router.post(
+    "/billing/initiate/{plan_id}",
+    response={200: OPayCheckoutResponseOut, 400: dict, 403: dict, 404: dict},
+    auth=JWTAuth(),
+)
 def initiate_subscription_billing(request, plan_id: int):
     """
     Initiates an OPay payment checkout link or activates free tier subscriptions for a plan.
     """
-    user = request.user
-    if not user and hasattr(request, 'user'):
-        user = request.user
-
-    if not user or not user.is_authenticated:
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
         return 403, {"detail": "Authentication credentials required."}
 
-    customer_profile = getattr(user, 'merchant_profile', None) or getattr(user, 'customer_profile', None)
+    customer_profile = getattr(user, "merchant_profile", None) or getattr(user, "customer_profile", None)
     if not customer_profile:
         return 400, {"detail": "Billing operation failed. Complete your vendor profile onboarding setup first."}
 
@@ -73,18 +74,25 @@ def initiate_subscription_billing(request, plan_id: int):
     except SubscriptionPlan.DoesNotExist:
         return 404, {"detail": "Subscription plan not found."}
 
+    price_dec = Decimal(str(plan.price or "0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
     # Handle Free Tier Activation instantly
-    if plan.price <= 0:
+    if price_dec <= Decimal("0.00"):
+        cycle_days = getattr(plan, "duration_days", None) or 30
         vendor_sub, _ = VendorSubscription.objects.get_or_create(vendor_profile=customer_profile)
         vendor_sub.plan = plan
         vendor_sub.is_active = True
-        vendor_sub.subscription_expires_at = timezone.now() + timezone.timedelta(days=30)
+        vendor_sub.subscription_expires_at = timezone.now() + timezone.timedelta(days=cycle_days)
         vendor_sub.save()
         return 200, {
             "success": True,
             "checkout_url": None,
-            "message": f"Free tier '{plan.name}' activated successfully."
+            "message": f"Free tier '{plan.name}' activated successfully.",
         }
+
+    total_amount_kobo = int((price_dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if total_amount_kobo <= 0:
+        return 400, {"detail": "Invalid subscription plan amount."}
 
     invoice = None
     try:
@@ -92,32 +100,30 @@ def initiate_subscription_billing(request, plan_id: int):
             invoice = SubscriptionInvoice.objects.create(
                 vendor_profile=customer_profile,
                 plan=plan,
-                amount=plan.price,
+                amount=price_dec,
                 reference_id=f"SUB-TMP-{timezone.now().strftime('%Y%m%d%H%M%S')}-{user.id}",
-                status=SubscriptionInvoice.PaymentStatus.PENDING
+                status=SubscriptionInvoice.PaymentStatus.PENDING,
             )
             payment_reference = f"SUB-{invoice.id}-{user.id}"
             invoice.reference_id = payment_reference
-            invoice.save()
+            invoice.save(update_fields=["reference_id"])
 
-        total_amount_kobo = int((Decimal(plan.price) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         url = f"{OPAY_BASE_URL}/api/v1/international/cashier/create"
-        
+
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {settings.OPAY_PUBLIC_KEY}",
-            "MerchantId": str(settings.OPAY_MERCHANT_ID)
+            "MerchantId": str(settings.OPAY_MERCHANT_ID),
         }
 
-        host_domain = str(settings.BACKEND_URL).rstrip('/')
-        
-        frontend_domain = settings.FRONTEND_URL
-        
+        host_domain = str(settings.BACKEND_URL).rstrip("/")
+        frontend_domain = str(settings.FRONTEND_URL).rstrip("/")
+
         verify_path = f"/merchant/billing/verify/{invoice.id}"
         return_url = f"{frontend_domain}{verify_path}"
         cancel_url = f"{frontend_domain}/merchant/subscriptions"
         callback_url = f"{host_domain}/api/v1/payment/billing/verify/{invoice.id}"
-        
+
         product_name = f"{plan.name} License"
         product_desc = "Platform subscription charge for merchant account validation loops."
         user_name = f"{user.first_name} {user.last_name}".strip() or "Platform Merchant"
@@ -127,7 +133,7 @@ def initiate_subscription_billing(request, plan_id: int):
             "reference": str(payment_reference),
             "amount": {
                 "total": total_amount_kobo,
-                "currency": "NGN"
+                "currency": "NGN",
             },
             "returnUrl": str(return_url),
             "callbackUrl": str(callback_url),
@@ -136,15 +142,24 @@ def initiate_subscription_billing(request, plan_id: int):
             "userInfo": {
                 "userEmail": str(user.email),
                 "userId": str(user.id),
-                "userName": str(user_name)
+                "userName": str(user_name),
             },
             "product": {
                 "name": str(product_name),
-                "description": str(product_desc[:120])
-            }
+                "description": str(product_desc[:120]),
+            },
         }
 
-        response = requests.post(url, data=json.dumps(payload), headers=headers, timeout=15)
+        logger.info(
+            "Initiating OPay subscription checkout: invoice=%s plan=%s (%s) price_ngn=%s amount_kobo=%s",
+            invoice.id,
+            plan.id,
+            plan.name,
+            price_dec,
+            total_amount_kobo,
+        )
+
+        response = requests.post(url, json=payload, headers=headers, timeout=15)
         response_data = response.json()
 
         if response_data.get("code") == "00000":
@@ -152,18 +167,19 @@ def initiate_subscription_billing(request, plan_id: int):
             return 200, {
                 "success": True,
                 "checkout_url": checkout_url,
-                "message": "OPay checkout session initialized successfully."
+                "message": "OPay checkout session initialized successfully.",
             }
-        else:
-            if invoice and invoice.id:
-                invoice.delete()
-            logger.error("OPay checkout creation rejected: %s", response_data)
-            return 400, {"detail": "The payment gateway rejected the request. Please try again later."}
+
+        if invoice and invoice.id:
+            invoice.delete()
+        gateway_msg = response_data.get("message") or "The payment gateway rejected the request. Please try again later."
+        logger.error("OPay checkout creation rejected (plan=%s, kobo=%s): %s", plan.id, total_amount_kobo, response_data)
+        return 400, {"detail": gateway_msg}
 
     except Exception:
         if invoice and invoice.id:
             invoice.delete()
-        logger.exception("OPay checkout creation failed")
+        logger.exception("OPay checkout creation failed for plan=%s", plan_id)
         return 400, {"detail": "Could not reach the payment gateway. Please try again."}
 
 @router.post("/billing/verify/{invoice_id}", response={200: dict, 400: dict, 404: dict})
