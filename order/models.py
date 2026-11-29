@@ -71,6 +71,7 @@ class Order(models.Model):
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    escrow_credited_at = models.DateTimeField(null=True, blank=True)
 
 
     def calculate_and_set_splits(self):

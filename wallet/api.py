@@ -46,9 +46,10 @@ def _raise_for_lockout(code, what="PIN"):
         raise HttpError(403, f"Incorrect {what}.")
 
 
-async def _paystack(client, method, path, **kwargs):
-    r = await client.request(method, f"{PAYSTACK}{path}", headers=paystack_headers(),
-                             timeout=15.0, **kwargs)
+async def _paystack(client: httpx.AsyncClient, method: str, path: str, **kwargs):
+    headers = {**paystack_headers(), **kwargs.pop("headers", {})}
+    kwargs.setdefault("timeout", 15.0)
+    r = await client.request(method, f"{PAYSTACK}{path}", headers=headers, **kwargs)
     try:
         body = r.json()
     except ValueError:
@@ -186,8 +187,11 @@ async def request_vendor_payout(request, data: PayoutRequestInput):
         raise HttpError(400, f"Minimum payout is ₦{MIN_PAYOUT:,.2f}.")
 
     settlement = await PaymentSettlementAccount.objects.filter(
-        id=data.settlement_account_id, profile=profile, is_verified=True,
-        recipient_code__isnull=False).afirst()
+        id=data.settlement_account_id,
+        profile=profile,
+        is_verified=True,
+        recipient_code__isnull=False,
+    ).afirst()
     if not settlement:
         raise HttpError(404, "Verified settlement account not found. Please set up your bank account.")
 
@@ -196,8 +200,8 @@ async def request_vendor_payout(request, data: PayoutRequestInput):
         raise HttpError(400, "Set up your 4-digit transfer PIN first.")
 
     # PIN check with lockout (failures persist)
-    code = await sync_to_async(verify_with_lockout)(profile, lambda w: w.verify_pin(data.pin))
-    _raise_for_lockout(code)
+    pin_status = await sync_to_async(verify_with_lockout)(profile, lambda w: w.verify_pin(data.pin))
+    _raise_for_lockout(pin_status)
 
     # Reserve funds under a row lock BEFORE touching Paystack
     try:
@@ -214,14 +218,19 @@ async def request_vendor_payout(request, data: PayoutRequestInput):
     }
 
     try:
-        async with httpx.AsyncClient() as client:
-            code, body = await _paystack(client, "POST", "/transfer", json={
-                "source": "balance",
-                "amount": int(amount * 100),
-                "recipient": settlement.recipient_code,
-                "reference": payout.reference,       # Paystack dedupes on this, so retries are safe
-                "reason": data.narration,
-            })
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            http_status, body = await _paystack(
+                client,
+                "POST",
+                "/transfer",
+                json={
+                    "source": "balance",
+                    "amount": int(amount * 100),
+                    "recipient": settlement.recipient_code,
+                    "reference": payout.reference,  # Paystack dedupes on this, so retries are safe
+                    "reason": (data.narration or "Aika Vendor Payout")[:100],
+                },
+            )
     except httpx.RequestError:
         # Ambiguous: Paystack may have received it. Do NOT refund. Webhooks/reconcile will settle it.
         logger.exception("Transfer request outcome unknown for %s", payout.reference)
@@ -230,7 +239,12 @@ async def request_vendor_payout(request, data: PayoutRequestInput):
     transfer = body.get("data") or {}
     transfer_code = transfer.get("transfer_code")
 
-    if code in (200, 201) and body.get("status"):
+    if transfer_code:
+        await sync_to_async(
+            lambda: type(payout).objects.filter(pk=payout.pk).update(opay_order_id=transfer_code)
+        )()
+
+    if http_status in (200, 201) and body.get("status"):
         tstatus = transfer.get("status")
         if tstatus == "success":
             await sync_to_async(finalize_payout)(payout.reference, "success", transfer_code)
@@ -242,18 +256,17 @@ async def request_vendor_payout(request, data: PayoutRequestInput):
             logger.error("Paystack transfer OTP is enabled; disable it for API transfers (%s)", payout.reference)
             await sync_to_async(finalize_payout)(payout.reference, "failed", transfer_code, reason="otp_required")
             raise HttpError(400, "Payouts are temporarily unavailable. Please contact support.")
-        # 'pending' etc.: keep PROCESSING until the transfer.* webhook arrives
-        await sync_to_async(
-            lambda: type(payout).objects.filter(pk=payout.pk).update(opay_order_id=transfer_code))()
+        # 'pending' / 'received': keep PROCESSING until the transfer.* webhook arrives
         return pending_response
 
-    if 400 <= code < 500:
+    if 400 <= http_status < 500:
         # Definitive rejection: no money moved. Safe to restore the balance.
         logger.error("Paystack rejected transfer %s: %s", payout.reference, body.get("message"))
         await sync_to_async(finalize_payout)(
-            payout.reference, "failed", reason=str(body.get("message", "rejected")))
+            payout.reference, "failed", reason=str(body.get("message", "rejected"))
+        )
         raise HttpError(400, "The bank transfer could not be started. Your balance was restored.")
 
     # 5xx or anything unexpected: ambiguous, leave PROCESSING
-    logger.error("Unexpected Paystack response %s for %s", code, payout.reference)
+    logger.error("Unexpected Paystack response %s for %s", http_status, payout.reference)
     return pending_response

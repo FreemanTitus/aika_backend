@@ -153,6 +153,7 @@ def get_vapid_public_key(request):
 def _build_home_feed(customer_location_id: Optional[int] = None):
     now = timezone.now()
 
+    # --- A. Restaurants (Featured first, fallback to active restaurants) ---
     base_restaurants = (
         MerchantProfile.objects.filter(
             is_approved=True,
@@ -160,7 +161,7 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             business_type="restaurant",
         )
         .filter(active_merchant_access_q(now))
-        .select_related("storefront_config", "user", "user__base_location")
+        .select_related("storefront_config", "user", "user__base_location", "vendorsubscription__plan")
         .annotate(
             effective_plan_price=Coalesce(
                 "vendorsubscription__plan__price",
@@ -174,15 +175,14 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
     if customer_location_id is not None:
         base_restaurants = base_restaurants.filter(user__base_location_id=int(customer_location_id))
 
-    # 1. Pull featured restaurants first (featured plan flag or highest plan tier)
     restaurants_qs = list(
         base_restaurants.filter(
-            vendorsubscription__plan__has_featured_placement=True,
             vendorsubscription__is_active=True,
+            vendorsubscription__subscription_expires_at__gt=now,
+            vendorsubscription__plan__has_featured_placement=True,
         ).order_by("-effective_plan_price", "-rating", "-review_count")[:12]
     )
 
-    # Fallback to all active restaurants in the hub if none have featured placement yet
     if not restaurants_qs:
         restaurants_qs = list(
             base_restaurants.order_by("-effective_plan_price", "-rating", "-review_count")[:12]
@@ -190,7 +190,6 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
 
     vendor_ids = [r.id for r in restaurants_qs]
 
-    # 2. Fetch dishes for the featured meals section (restaurant products use category="restaurant" + sub_category)
     dishes = list(
         Product.objects.filter(
             vendor_id__in=vendor_ids,
@@ -202,7 +201,6 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
         .order_by("-bonanza_mode", "-vendor__rating", "name")[:24]
     )
 
-    # 3. Compile menu subcategory tags per vendor & pre-fetch fallback cover images in bulk
     categories_by_vendor = {}
     fallback_cover_by_vendor = {}
 
@@ -265,6 +263,7 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
     restaurants = []
     for vendor in restaurants_qs:
         storefront = getattr(vendor, "storefront_config", None)
+        sub = vendor.active_subscription
         if storefront and getattr(storefront, "hero_image", None):
             custom_cover = storefront.hero_image.url
         else:
@@ -277,6 +276,7 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             "rating": float(vendor.rating or 0),
             "review_count": vendor.review_count,
             "is_open": bool(getattr(vendor, "is_currently_open", True)),
+            "is_featured": bool(sub and sub.has_featured_placement),
             "cover_image": custom_cover,
             "tags": categories_by_vendor.get(vendor.id, [])[:3],
             "prep_minutes": 25,
@@ -289,11 +289,95 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             ),
         })
 
+    # --- B. E-commerce Vendors & Featured Products ---
+    base_ecommerce_vendors = (
+        MerchantProfile.objects.filter(
+            is_approved=True,
+            is_active_store=True,
+            business_type="e_commerce",
+        )
+        .filter(active_merchant_access_q(now))
+        .select_related("storefront_config", "user", "user__base_location", "vendorsubscription__plan")
+        .annotate(
+            effective_plan_price=Coalesce(
+                "vendorsubscription__plan__price",
+                Value(Decimal("0.00")),
+                output_field=DecimalField(max_digits=12, decimal_places=2),
+            )
+        )
+        .distinct()
+    )
+
+    if customer_location_id is not None:
+        base_ecommerce_vendors = base_ecommerce_vendors.filter(
+            user__base_location_id=int(customer_location_id)
+        )
+
+    featured_ecom_qs = base_ecommerce_vendors.filter(
+        vendorsubscription__is_active=True,
+        vendorsubscription__subscription_expires_at__gt=now,
+        vendorsubscription__plan__has_featured_placement=True,
+    )
+
+    ecom_vendor_ids = list(
+        (featured_ecom_qs if featured_ecom_qs.exists() else base_ecommerce_vendors)
+        .order_by("-effective_plan_price", "-rating", "-review_count")
+        .values_list("id", flat=True)[:12]
+    )
+
+    ecom_products_qs = (
+        Product.objects.filter(
+            vendor_id__in=ecom_vendor_ids,
+            is_available=True,
+        )
+        .exclude(image="")
+        .exclude(image__isnull=True)
+        .select_related("vendor", "vendor__storefront_config", "sub_category")
+        .order_by("-bonanza_mode", "-vendor__rating", "name")[:24]
+    )
+
+    featured_products = []
+    seen_product_categories = {}
+    for product in ecom_products_qs:
+        cat_key = (
+            product.sub_category.slug
+            if product.sub_category
+            else (product.category or product.vendor.ecommerce_sub_category or "general")
+        )
+        cat_label = (
+            product.sub_category.name
+            if product.sub_category
+            else get_product_category_label(product)
+        )
+        seen_product_categories[cat_key] = cat_label
+
+        storefront = getattr(product.vendor, "storefront_config", None)
+        featured_products.append({
+            "id": product.id,
+            "name": product.name,
+            "price": float(product.price),
+            "current_price": float(product.current_price),
+            "bonanza_mode": bool(product.bonanza_mode),
+            "image": product.image.url if product.image else None,
+            "category": cat_key,
+            "category_label": cat_label,
+            "ecommerce_sub_category": product.vendor.ecommerce_sub_category,
+            "badge": badge(product.vendor, product),
+            "vendor_id": product.vendor_id,
+            "vendor_name": product.vendor.company_name,
+            "vendor_slug": storefront.store_slug if storefront else None,
+            "vendor_rating": float(product.vendor.rating or 0),
+        })
+
     return {
         "status": "success",
         "featured_meals": meals,
         "meal_categories": [{"key": key, "label": label} for key, label in seen_categories.items()],
         "restaurants": restaurants,
+        "featured_products": featured_products,
+        "product_categories": [
+            {"key": key, "label": label} for key, label in seen_product_categories.items()
+        ],
     }
 
 

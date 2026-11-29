@@ -11,8 +11,8 @@ from django.db.models.functions import TruncDate
 from django.db import transaction, IntegrityError
 from django.core.files.base import ContentFile
 from django.utils.text import slugify
-from asgiref.sync import sync_to_async
 from ninja import Router, Form, File, Schema, Field
+from django.core.exceptions import ObjectDoesNotExist
 from ninja.errors import HttpError
 from ninja.files import UploadedFile
 from datetime import datetime
@@ -152,34 +152,47 @@ def get_merchant_dashboard_summary_api(request):
     Synchronously aggregates marketplace order metrics, history logs,
     and dynamic chart trends for the active merchant profile.
     """
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        return JsonResponse({"detail": "Authentication credentials were not provided."}, status=401)
+
     try:
-        profile = MerchantProfile.objects.select_related("user").get(user=request.user)
+        profile = MerchantProfile.objects.select_related("user").get(user=user)
     except MerchantProfile.DoesNotExist:
         return JsonResponse({"detail": "Merchant identity profile not found."}, status=403)
 
-    # --- Fetch Subscription & 7-Day Trial Status ---
+    # --- Fetch Subscription & 30-Day Trial Status ---
     access_status = evaluate_merchant_subscription_or_trial(profile)
 
     try:
         subscription = VendorSubscription.objects.select_related("plan").get(vendor_profile=profile)
         sub_has_access = bool(subscription.has_valid_access)
         sub_plan_name = subscription.plan.name if subscription.plan else None
-        remaining_orders = subscription.remaining_orders
+        sub_remaining_orders = subscription.remaining_orders if sub_has_access else 0
     except VendorSubscription.DoesNotExist:
         sub_has_access = False
         sub_plan_name = None
-        remaining_orders = None
+        sub_remaining_orders = None
 
     has_valid_access = bool(sub_has_access or access_status.has_access)
 
     if sub_has_access and sub_plan_name:
         plan_name = sub_plan_name
+        remaining_orders = sub_remaining_orders
     elif access_status.is_on_trial:
-        plan_name = f"7-Day Free Trial ({access_status.trial_days_remaining}d left)"
+        plan_name = f"30-Day Free Trial ({access_status.trial_days_remaining}d left)"
+        trial_start = profile.trial_started_at or (timezone.now() - timedelta(days=30))
+        trial_used = MarketplaceOrder.objects.filter(
+            vendor=profile,
+            created_at__gte=trial_start,
+        ).exclude(status="cancelled").count()
+        remaining_orders = max(0, 25 - trial_used)
     elif access_status.reason == "trial_expired":
         plan_name = "Free Trial Expired"
+        remaining_orders = 0
     else:
         plan_name = sub_plan_name or "No Active Plan"
+        remaining_orders = 0
 
     metrics_query = MarketplaceOrder.objects.filter(vendor=profile).aggregate(
         total_rev=Sum("subtotal", filter=Q(status="completed")),
@@ -198,7 +211,7 @@ def get_merchant_dashboard_summary_api(request):
     # =========================================================================
     # DYNAMIC CHART TRENDS AGGREGATION (Past 7 Days)
     # =========================================================================
-    today = timezone.now().date()
+    today = timezone.localdate()
     start_date = today - timedelta(days=6)
 
     recent_trend_qs = (
@@ -215,13 +228,13 @@ def get_merchant_dashboard_summary_api(request):
         .order_by("order_date")
     )
 
-    trend_map = {}
-    for entry in recent_trend_qs:
-        d_str = str(entry["order_date"])
-        trend_map[d_str] = {
+    trend_map = {
+        str(entry["order_date"]): {
             "revenue": float(entry["daily_revenue"] or 0.0),
             "count": int(entry["daily_count"] or 0),
         }
+        for entry in recent_trend_qs
+    }
 
     days_labels = []
     days_revenue = []
@@ -231,7 +244,6 @@ def get_merchant_dashboard_summary_api(request):
         current_d = start_date + timedelta(days=i)
         d_str = str(current_d)
         days_labels.append(current_d.strftime("%a"))
-
         data_point = trend_map.get(d_str, {"revenue": 0.0, "count": 0})
         days_revenue.append(data_point["revenue"])
         days_volumes.append(data_point["count"])
@@ -247,17 +259,22 @@ def get_merchant_dashboard_summary_api(request):
     )
 
     for order in orders_queryset:
-        c_name = order.customer.first_name if order.customer else "Walk-in Customer"
-        c_phone = order.customer.user.phone_number if (order.customer and order.customer.user) else ""
+        c_name = getattr(order.customer, "first_name", None) or "Walk-in Customer"
+        c_user = getattr(order.customer, "user", None) if order.customer else None
+        c_phone = getattr(c_user, "phone_number", "") or ""
 
-        ref = getattr(order.logistics_dispatch, "order_reference", order.id) or order.id
+        try:
+            dispatch = order.logistics_dispatch
+            ref = getattr(dispatch, "order_reference", None) or str(order.id)
+        except ObjectDoesNotExist:
+            ref = getattr(order, "order_reference", None) or str(order.id)
 
         recent_orders.append({
             "id": order.id,
             "order_reference": ref,
             "customer_name": c_name,
             "customer_phone": c_phone,
-            "total_amount": float(order.subtotal),
+            "total_amount": float(order.subtotal or 0.0),
             "status": str(order.status).lower().strip(),
         })
 

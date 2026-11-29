@@ -57,51 +57,82 @@ class CheckoutShippingOptions:
         }
 
 
+# @dataclass(frozen=True)
+# class MerchantAccessStatus:
+#     has_access: bool
+#     is_subscribed: bool
+#     is_on_trial: bool
+#     trial_days_remaining: int
+#     expires_at: Optional[datetime]
+#     reason: str  # "active_subscription" | "active_trial" | "trial_expired" | "subscription_expired" | "none"
+
+
 @dataclass(frozen=True)
 class MerchantAccessStatus:
     has_access: bool
     is_subscribed: bool
     is_on_trial: bool
+    plan: Optional[str]  # "trial" | "basic" | "standard" | "premium" | None
     trial_days_remaining: int
+    cycle_started_at: Optional[datetime]
     expires_at: Optional[datetime]
-    reason: str  # "active_subscription" | "active_trial" | "trial_expired" | "subscription_expired" | "none"
+    max_products: Optional[int]
+    max_monthly_orders: Optional[int]
+    featured_on_landing: bool
+    free_advertising: bool
+    reason: str
 
 
 def evaluate_merchant_subscription_or_trial(
     merchant,
     now: Optional[datetime] = None,
 ) -> MerchantAccessStatus:
-    """
-    Single source of truth for checking whether a MerchantProfile has an active
-    paid subscription (on MerchantProfile or VendorSubscription) or an active trial.
-    """
     now = now or timezone.now()
 
     # 1. Check active VendorSubscription first
     active_sub = _get_active_vendor_subscription(merchant, now)
     if active_sub is not None:
+        plan = getattr(active_sub, "plan", None)
+        plan_code = getattr(plan, "slug", None) or getattr(plan, "name", None) or "subscribed"
+        cycle_days = plan.duration_days if plan else 30
+        cycle_start = (
+            active_sub.subscription_expires_at - timedelta(days=cycle_days)
+            if active_sub.subscription_expires_at
+            else now
+        )
         return MerchantAccessStatus(
             has_access=True,
             is_subscribed=True,
             is_on_trial=False,
+            plan=plan_code,
             trial_days_remaining=0,
+            cycle_started_at=cycle_start,
             expires_at=active_sub.subscription_expires_at,
+            max_products=plan.max_products if plan else None,
+            max_monthly_orders=plan.max_monthly_orders if plan else None,
+            featured_on_landing=bool(plan and plan.has_featured_placement),
+            free_advertising=bool(plan and plan.has_featured_placement),
             reason="active_subscription",
         )
 
     # 2. Check legacy/direct MerchantProfile subscription flags
-    if merchant.is_subscribed:
-        if merchant.subscription_expires_at is None or now < merchant.subscription_expires_at:
-            return MerchantAccessStatus(
-                has_access=True,
-                is_subscribed=True,
-                is_on_trial=False,
-                trial_days_remaining=0,
-                expires_at=merchant.subscription_expires_at,
-                reason="active_subscription",
-            )
+    if merchant.is_subscribed and merchant.subscription_expires_at and now < merchant.subscription_expires_at:
+        return MerchantAccessStatus(
+            has_access=True,
+            is_subscribed=True,
+            is_on_trial=False,
+            plan="basic",
+            trial_days_remaining=0,
+            cycle_started_at=merchant.subscription_expires_at - timedelta(days=30),
+            expires_at=merchant.subscription_expires_at,
+            max_products=25,
+            max_monthly_orders=25,
+            featured_on_landing=False,
+            free_advertising=False,
+            reason="active_subscription",
+        )
 
-    # 3. Check active free trial
+    # 3. Check active 30-day free trial
     if merchant.trial_ends_at and now < merchant.trial_ends_at:
         delta = merchant.trial_ends_at - now
         days_left = max(1, delta.days + (1 if delta.seconds > 0 else 0))
@@ -109,12 +140,18 @@ def evaluate_merchant_subscription_or_trial(
             has_access=True,
             is_subscribed=False,
             is_on_trial=True,
+            plan="trial",
             trial_days_remaining=days_left,
+            cycle_started_at=merchant.trial_started_at,
             expires_at=merchant.trial_ends_at,
+            max_products=25,
+            max_monthly_orders=25,
+            featured_on_landing=False,
+            free_advertising=False,
             reason="active_trial",
         )
 
-    # 4. Determine why access is inactive
+    # 4. Inactive / Expired
     sub_expiry = getattr(getattr(merchant, "vendorsubscription", None), "subscription_expires_at", None)
     effective_expiry = sub_expiry or merchant.subscription_expires_at
 
@@ -129,13 +166,19 @@ def evaluate_merchant_subscription_or_trial(
         has_access=False,
         is_subscribed=False,
         is_on_trial=False,
+        plan=None,
         trial_days_remaining=0,
+        cycle_started_at=None,
         expires_at=effective_expiry or merchant.trial_ends_at,
+        max_products=0,
+        max_monthly_orders=0,
+        featured_on_landing=False,
+        free_advertising=False,
         reason=reason,
     )
 
 
-def ensure_merchant_trial_on_approval(merchant, days: int = 7) -> bool:
+def ensure_merchant_trial_on_approval(merchant, days: int = 30) -> bool:
     """
     Mutates `merchant` in-memory to grant a one-time free trial upon approval
     if the vendor does not already have an active subscription or prior trial.

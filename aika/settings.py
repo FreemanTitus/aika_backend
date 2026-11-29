@@ -146,71 +146,73 @@ if DEBUG:
         'bypass-tunnel-reminder', # Include this if using localtunnel headers
     ]
 
-# FRONTEND_URL = "http://172.20.10.4:8000"
-FRONTEND_URL = "https://www.useaika.ng"
+else: 
 
-BACKEND_URL = "https://www.useaika.ng"
+    # FRONTEND_URL = "http://172.20.10.4:8000"
+    FRONTEND_URL = "https://www.useaika.ng"
 
-ALLOWED_HOSTS = [
-    "www.useaika.ng",
-    "useaika.ng",
-    "www.useaika.com.ng",
-    "useaika.com.ng",
-    "102.203.117.148",
-    "localhost",
-    "127.0.0.1",
-]
+    BACKEND_URL = "https://www.useaika.ng"
 
-CSRF_TRUSTED_ORIGINS = [
-    "https://www.useaika.ng",
-    "https://useaika.ng",
-    "https://www.useaika.com.ng",
-    "https://useaika.com.ng",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
+    ALLOWED_HOSTS = [
+        "www.useaika.ng",
+        "useaika.ng",
+        "www.useaika.com.ng",
+        "useaika.com.ng",
+        "102.203.117.148",
+        "localhost",
+        "127.0.0.1",
+    ]
 
-CORS_ALLOW_CREDENTIALS = True
+    CSRF_TRUSTED_ORIGINS = [
+        "https://www.useaika.ng",
+        "https://useaika.ng",
+        "https://www.useaika.com.ng",
+        "https://useaika.com.ng",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
 
-USE_X_FORWARDED_HOST = True
-SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    CORS_ALLOW_CREDENTIALS = True
 
-# List your specific frontend domains explicitly
-CORS_ALLOWED_ORIGINS = [
-    "https://www.useaika.ng",
-    "https://useaika.ng",
-    "https://www.useaika.com.ng",
-    "https://useaika.com.ng",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
+    USE_X_FORWARDED_HOST = True
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
-# Allow standard headers and methods
-CORS_ALLOW_METHODS = [
-    'DELETE',
-    'GET',
-    'OPTIONS',
-    'PATCH',
-    'POST',
-    'PUT',
-]
+    # List your specific frontend domains explicitly
+    CORS_ALLOWED_ORIGINS = [
+        "https://www.useaika.ng",
+        "https://useaika.ng",
+        "https://www.useaika.com.ng",
+        "https://useaika.com.ng",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
 
-CORS_ALLOW_HEADERS = [
-    "idempotency-key",
-    'accept',
-    'accept-encoding',
-    'authorization',
-    'content-type',
-    'dnt',
-    'origin',
-    'user-agent',
-    'x-csrftoken',
-    'x-requested-with',
-    'ngrok-skip-browser-warning',
-    'x-chat-token',        # guest support-chat secret
-    'x-captcha-token',     # Turnstile token sent on registration
-    'bypass-tunnel-reminder', # Include this if using localtunnel headers
-]
+    # Allow standard headers and methods
+    CORS_ALLOW_METHODS = [
+        'DELETE',
+        'GET',
+        'OPTIONS',
+        'PATCH',
+        'POST',
+        'PUT',
+    ]
+
+    CORS_ALLOW_HEADERS = [
+        "idempotency-key",
+        'accept',
+        'accept-encoding',
+        'authorization',
+        'content-type',
+        'dnt',
+        'origin',
+        'user-agent',
+        'x-csrftoken',
+        'x-requested-with',
+        'ngrok-skip-browser-warning',
+        'x-chat-token',        # guest support-chat secret
+        'x-captcha-token',     # Turnstile token sent on registration
+        'bypass-tunnel-reminder', # Include this if using localtunnel headers
+    ]
 
 
 ROOT_URLCONF = 'aika.urls'
@@ -434,6 +436,16 @@ LOGGING = {
         'merchant.api': {
             'handlers': ['console', 'file'],
             'level': 'DEBUG' if DEBUG else 'INFO',
+            'propagate': False,
+        },
+        'weasyprint': {
+            'handlers': ['console', 'file'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'weasyprint.progress': {
+            'handlers': ['console', 'file'],
+            'level': 'WARNING',
             'propagate': False,
         },
     },

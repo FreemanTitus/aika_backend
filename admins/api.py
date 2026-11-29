@@ -3,6 +3,7 @@ import logging
 from django.shortcuts import get_object_or_404
 from typing import List, Optional
 from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from ninja import Router, Query, File, Form
 from ninja.files import UploadedFile
 from channels.layers import get_channel_layer
@@ -523,30 +524,35 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
         else:
             return 400, {"detail": "Malformed pipeline payload action rejected."}
         
-@router.delete("/vendors/{vendor_id}", response={200: dict, 403: dict, 404: dict})
+@router.delete("/vendors/{vendor_id}", response={200: dict, 400: dict, 403: dict, 404: dict})
 def delete_vendor_profile(request, vendor_id: str):
     """
-    Permanently purges a corporate profile anchor from the active ledger registry.
+    Permanently purges a vendor profile and its linked user account from the system ledger.
     """
     _require_admin(request.auth)
 
-    user = request.auth
-    
-
     try:
-        vendor = MerchantProfile.objects.get(id=vendor_id)
+        vendor = MerchantProfile.objects.select_related("user").get(id=vendor_id)
     except MerchantProfile.DoesNotExist:
         return 404, {"detail": "Vendor entity not found."}
 
-    company_identifier = vendor.company_name
+    user = getattr(vendor, "user", None)
+
+    company_identifier = vendor.company_name or (user.email if user else str(vendor.id))
 
     try:
         with transaction.atomic():
+            if user:
+                user.delete()
             vendor.delete()
             return 200, {
                 "success": True,
-                "message": f"Data purge sequence complete. {company_identifier} has been entirely deleted from the system ledger."
+                "message": f"Data purge sequence complete. {company_identifier} has been entirely deleted from the system ledger.",
             }
+    except ProtectedError:
+        return 400, {
+            "detail": f"Cannot delete {company_identifier} because active orders, payouts, or ledger records are still linked to this vendor."
+        }
     except Exception as e:
         return 400, {"detail": f"Critical anomaly blocked anchor destruction sequence: {str(e)}"}
 
@@ -911,6 +917,37 @@ def list_admin_customers(request):
 
     return 200, customers_data
 
+@router.delete("/customers/{customer_id}", response={200: dict, 400: dict, 403: dict, 404: dict})
+def delete_customer_account(request, customer_id: str):
+    """
+    Permanently purges a customer profile and its linked user account.
+    """
+    _require_admin(request.auth)
+
+    try:
+        profile = IndividualProfile.objects.select_related("user").get(id=customer_id)
+    except IndividualProfile.DoesNotExist:
+        return 404, {"detail": "Customer profile not found."}
+
+    user = profile.user
+
+    customer_identifier = profile.full_name or user.email or str(profile.id)
+
+    try:
+        with transaction.atomic():
+            # Deleting the linked user also cascades to IndividualProfile (OneToOneField CASCADE)
+            user.delete()
+            return 200, {
+                "success": True,
+                "message": f"Data purge sequence complete. {customer_identifier} has been permanently deleted from the system.",
+            }
+    except ProtectedError:
+        return 400, {
+            "detail": f"Cannot delete {customer_identifier} because active orders, deliveries, or payment records are still linked to this account."
+        }
+    except Exception as e:
+        return 400, {"detail": f"Critical anomaly blocked customer purge sequence: {str(e)}"}
+    
 # ###########################################################
 # Rider Management APIs
 # ###########################################################

@@ -14,9 +14,9 @@ from django.utils import timezone
 from ninja import Query, Router, Header
 from ninja.errors import HttpError
 from weasyprint import HTML
-
+from datetime import datetime
 from accounts.models import CustomUser
-from accounts.utils import JWTAuth, compute_tariff_breakdown, verify_jwt_token
+from accounts.utils import JWTAuth, verify_jwt_token
 from customers.models import CustomerWallet, IndividualProfile
 from merchant.models import MerchantProfile, StorefrontConfig
 from marketplace.models import (
@@ -25,7 +25,7 @@ from marketplace.models import (
 )
 from order.models import Order as LogisticOrder, UserCartItem
 from order.services import process_order_referral_reward
-from wallet.utils import PAID_ORDER_STATES, verify_order_payment
+from wallet.utils import PAID_ORDER_STATES, verify_order_payment, _credit_vendor_escrow_once
 
 from .schemas import (
     CategoryFilterSchema, CheckoutRequestInput, OrderSummaryResponse,
@@ -34,7 +34,7 @@ from .schemas import (
 )
 from .utils import (
     AreaRequiredError, KeyConflictError, _calculate_distance_delivery_fee, apply_wallet_to_order, decide_fulfillment, ensure_payment_link,
-    parse_clean_id, release_unpaid_order, sanitize_customer_coordinates, _resolve_buyer_area, _parse_idempotency_key
+    release_unpaid_order, sanitize_customer_coordinates, _resolve_buyer_area, _parse_idempotency_key
 )
 from merchant.utils import active_merchant_access_q
 
@@ -85,10 +85,16 @@ def _clear_user_cart_for_order(order):
 
 def _post_payment_side_effects(order):
     """
-    Cart cleanup and referral reward after a confirmed payment. Each step is
-    isolated: a failing side effect must never turn a confirmed payment into an
-    error response (and the payment stays confirmed regardless).
+    Escrow credit, cart cleanup, and referral reward after a confirmed payment.
+    Each step is isolated: a failing side effect must never turn a confirmed
+    payment into an error response.
     """
+    try:
+        with transaction.atomic():
+            _credit_vendor_escrow_once(order)
+    except Exception:
+        logger.exception("Vendor escrow credit failed for order %s", order.id)
+
     for step in (_clear_user_cart_for_order, process_order_referral_reward):
         try:
             with transaction.atomic():  # savepoint per step
@@ -155,8 +161,8 @@ def get_marketplace_vendors_api(
     category: Optional[str] = None,
 ):
     """
-    Retrieves marketplace vendors (active paid subscribers AND active 7-day trial vendors).
-    Restaurants are restricted strictly to the customer's selected base location hub.
+    Retrieves marketplace vendors (active paid subscribers AND active 30-day trial vendors).
+    Restaurants are restricted to the customer's selected base location hub.
     E-commerce and other businesses remain globally visible.
     """
     now = timezone.now()
@@ -185,6 +191,7 @@ def get_marketplace_vendors_api(
                 output_field=DecimalField(max_digits=12, decimal_places=2),
             )
         )
+        .distinct()
         .order_by(
             '-effective_plan_price',
             '-rating',
@@ -206,20 +213,24 @@ def get_marketplace_vendors_api(
         has_valid_sub = bool(
             active_sub
             and active_sub.is_active
-            and (active_sub.subscription_expires_at is None or active_sub.subscription_expires_at > now)
+            and active_sub.subscription_expires_at
+            and active_sub.subscription_expires_at > now
         )
+
+        is_on_trial = not has_valid_sub and bool(vendor.trial_ends_at and vendor.trial_ends_at > now)
 
         if has_valid_sub and active_sub.plan:
             plan_name = active_sub.plan.name
             plan_price = float(active_sub.plan.price)
-        elif vendor.trial_ends_at and vendor.trial_ends_at > now:
-            plan_name = 'Free Trial'
+            is_featured = bool(active_sub.plan.has_featured_placement)
+        elif is_on_trial:
+            plan_name = '30-Day Free Trial'
             plan_price = 0.0
+            is_featured = False
         else:
             plan_name = 'Standard'
             plan_price = 0.0
-
-        is_premium = plan_price >= 15000
+            is_featured = False
 
         storefront = getattr(vendor, 'storefront_config', None)
         hero_image_url = storefront.hero_image.url if (storefront and storefront.hero_image) else None
@@ -241,19 +252,16 @@ def get_marketplace_vendors_api(
             "closing_time": vendor.closing_time.strftime("%H:%M") if vendor.closing_time else "22:00",
             "subscription_tier": plan_name,
             "subscription_price": plan_price,
-            "is_on_trial": not has_valid_sub and bool(vendor.trial_ends_at and vendor.trial_ends_at > now),
-            "is_featured_recommendation": is_premium,
+            "is_on_trial": is_on_trial,
+            "is_featured_recommendation": is_featured,
             "hero_image": hero_image_url,
             "store_slug": store_slug,
         }
 
         b_type = str(vendor.business_type).lower().strip()
 
-        if b_type in ['restaurant']:
-            if customer_location_id is not None:
-                if vendor_loc_id == int(customer_location_id):
-                    restaurants.append(vendor_data)
-            else:
+        if b_type == 'restaurant':
+            if customer_location_id is None or vendor_loc_id == int(customer_location_id):
                 restaurants.append(vendor_data)
         elif b_type in ['ecommerce', 'e_commerce', 'general']:
             if resolved_cat:
@@ -270,10 +278,24 @@ def get_marketplace_vendors_api(
         "data": {
             "restaurants": restaurants,
             "e_commerce": e_commerce,
-            "other_businesses": other_businesses
+            "other_businesses": other_businesses,
         }
     }
 
+def open_now_merchant_q(prefix: str = "", now: Optional[datetime] = None) -> Q:
+    """
+    Matches merchants whose opening/closing window covers the current local time,
+    handling both normal same-day shifts and overnight shifts.
+    """
+    current_time = timezone.localtime(now or timezone.now()).time()
+    open_field = f"{prefix}opening_time"
+    close_field = f"{prefix}closing_time"
+
+    normal_shift = Q(**{f"{open_field}__lte": current_time, f"{close_field}__gte": current_time})
+    overnight_shift = Q(**{f"{open_field}__gt": f"{close_field}"}) & (
+        Q(**{f"{open_field}__lte": current_time}) | Q(**{f"{close_field}__gte": current_time})
+    )
+    return normal_shift | overnight_shift
 
 @router.get("/products")
 def get_marketplace_products_api(
@@ -282,13 +304,15 @@ def get_marketplace_products_api(
     business_type: Optional[str] = None,
     category: Optional[str] = None,
     q: Optional[str] = None,
+    open_now: Optional[bool] = None,
     limit: int = 36,
 ):
     """
     Retrieves available products/dishes across active merchants (paid subscription or active trial).
-    Applies restaurant location geofencing and optional category/search filters.
+    Applies restaurant location geofencing, optional open-now filtering, and category/search filters.
     """
     now = timezone.now()
+    safe_limit = max(1, min(limit, 100))
 
     if not customer_location_id and request.user and request.user.is_authenticated:
         if hasattr(request.user, "base_location_id"):
@@ -306,12 +330,14 @@ def get_marketplace_products_api(
             "vendor__user",
             "vendor__user__base_location",
             "vendor__storefront_config",
+            "vendor__vendorsubscription",
+            "vendor__vendorsubscription__plan",
             "sub_category",
             "brand",
         )
         .annotate(
             effective_plan_price=Coalesce(
-                'vendor__vendorsubscription__plan__price',
+                "vendor__vendorsubscription__plan__price",
                 Value(Decimal("0.00")),
                 output_field=DecimalField(max_digits=12, decimal_places=2),
             )
@@ -320,7 +346,6 @@ def get_marketplace_products_api(
         .distinct()
     )
 
-    # Filter by marketplace tab / business type if specified
     if business_type:
         b_type = business_type.strip().lower()
         if b_type in {"restaurants", "restaurant"}:
@@ -334,12 +359,13 @@ def get_marketplace_products_api(
                 vendor__business_type__in=["restaurant", "e_commerce", "ecommerce", "general"]
             )
 
-    # Filter e-commerce products by resolved category (e.g. gadgets, apparel, appliances, beauty)
+    if open_now is True:
+        products_qs = products_qs.filter(open_now_merchant_q("vendor__", now))
+
     resolved_cat = _resolve_product_category(category)
     if resolved_cat:
         products_qs = products_qs.filter(category__iexact=resolved_cat)
 
-    # Text search across product name, description, brand, subcategory, or vendor name
     if q and q.strip():
         term = q.strip()
         products_qs = products_qs.filter(
@@ -350,7 +376,7 @@ def get_marketplace_products_api(
             | Q(brand__name__icontains=term)
         )
 
-    items = []
+    matched_items = []
     for product in products_qs:
         vendor = product.vendor
         vendor_loc_id = (
@@ -359,7 +385,6 @@ def get_marketplace_products_api(
             else None
         )
 
-        # Enforce hub geofencing on restaurant items
         if str(vendor.business_type).lower().strip() == "restaurant":
             if customer_location_id is not None and vendor_loc_id != int(customer_location_id):
                 continue
@@ -367,7 +392,17 @@ def get_marketplace_products_api(
         storefront = getattr(vendor, "storefront_config", None)
         store_slug = storefront.store_slug if storefront else None
 
-        items.append({
+        sub = getattr(vendor, "vendorsubscription", None)
+        is_featured_vendor = bool(
+            sub
+            and sub.is_active
+            and sub.subscription_expires_at
+            and sub.subscription_expires_at > now
+            and sub.plan
+            and sub.plan.has_featured_placement
+        )
+
+        matched_items.append({
             "id": product.id,
             "name": product.name,
             "description": product.description,
@@ -386,6 +421,7 @@ def get_marketplace_products_api(
                 "business_type": vendor.business_type,
                 "store_slug": store_slug,
                 "is_currently_open": getattr(vendor, "is_currently_open", True),
+                "is_featured_vendor": is_featured_vendor,
                 "rating": float(vendor.rating) if vendor.rating else 0.0,
                 "location_name": (
                     str(vendor.user.base_location.name)
@@ -395,8 +431,8 @@ def get_marketplace_products_api(
             },
         })
 
-        if len(items) >= max(1, min(limit, 100)):
-            break
+    total_count = len(matched_items)
+    items = matched_items[:safe_limit]
 
     return {
         "status": "success",
@@ -404,9 +440,9 @@ def get_marketplace_products_api(
         "data": {
             "items": items,
             "count": len(items),
+            "total_count": total_count,
         },
     }
-
 
 # =========================================================================
 # 2. GET VENDOR STOREFRONT DETAILS

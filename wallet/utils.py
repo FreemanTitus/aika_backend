@@ -278,3 +278,32 @@ def process_order_revenue_split(marketplace_order, force=False, include_delivery
         logger.info("Order %s settled: vendor wallet credited with %s", order.id, vendor_share)
 
     return True
+
+def _credit_vendor_escrow_once(order_obj) -> bool:
+    """
+    Credits `order_obj.vendor.vendor_wallet.escrow_balance` exactly once
+    for `order_obj.subtotal` (or your vendor payout share).
+    Returns True if newly credited, False if already credited.
+    """
+    vendor = getattr(order_obj, "vendor", None)
+    if not vendor:
+        return False
+
+    amount = order_obj.subtotal or Decimal("0.00")
+
+    with transaction.atomic():
+        # Claim the credit atomically so concurrent webhook + verify calls can't double-credit
+        updated = MarketplaceOrder.objects.filter(
+            pk=order_obj.pk,
+            escrow_credited_at__isnull=True,
+        ).update(
+            escrow_credited_at=timezone.now(),
+            paid_at=order_obj.paid_at or timezone.now(),
+        )
+        if not updated:
+            return False
+
+        order_obj.refresh_from_db(fields=["escrow_credited_at", "paid_at"])
+        VendorWallet.hold_in_escrow(vendor, amount)
+
+    return True

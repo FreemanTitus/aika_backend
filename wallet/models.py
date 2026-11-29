@@ -1,10 +1,12 @@
 import random
 import requests
+from django.db import transaction
 from django.conf import settings
 from django.db import models
+from django.db.models import F
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password, check_password
-
+from decimal import Decimal
 
 User = get_user_model()
 
@@ -28,6 +30,7 @@ class VendorWallet(models.Model):
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    escrow_credited_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.profile.company_name} Wallet (Avail: ₦{self.available_balance})"
@@ -42,6 +45,22 @@ class VendorWallet(models.Model):
         if not self.transfer_pin:
             return False
         return check_password(raw_pin, self.transfer_pin)
+
+    @classmethod
+    def hold_in_escrow(cls, vendor_profile, amount: Decimal) -> "VendorWallet":
+        """Atomically credits vendor escrow_balance for a confirmed order."""
+        amount = Decimal(str(amount or "0.00"))
+        if amount <= Decimal("0.00"):
+            wallet, _ = cls.objects.get_or_create(profile=vendor_profile)
+            return wallet
+
+        with transaction.atomic():
+            wallet, _ = cls.objects.select_for_update().get_or_create(profile=vendor_profile)
+            cls.objects.filter(pk=wallet.pk).update(
+                escrow_balance=F("escrow_balance") + amount
+            )
+            wallet.refresh_from_db(fields=["escrow_balance", "available_balance"])
+        return wallet
 
 
 class PaymentSettlementAccount(models.Model):

@@ -394,6 +394,7 @@ class MarketplaceOrder(models.Model):
     wallet_applied = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     payment_checkout_url = models.URLField(max_length=500, null=True, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
+    escrow_credited_at = models.DateTimeField(null=True, blank=True)
 
     class FulfillmentMode(models.TextChoices):
         PLATFORM_DISPATCH = 'platform_dispatch', 'Platform Rider Dispatch'

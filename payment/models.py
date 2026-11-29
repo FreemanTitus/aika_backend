@@ -165,10 +165,15 @@ class VendorSubscription(models.Model):
         return timezone.now() - timedelta(days=cycle_days)
 
     def get_orders_this_cycle_count(self):
-        """Calculates the number of marketplace orders placed with the vendor within the current billing cycle."""
-        return self.vendor_profile.vendor_orders.filter(
-            created_at__gte=self.billing_cycle_starts,
-        ).count()
+        """Calculates paid/non-cancelled orders for the vendor within the current billing cycle."""
+        return (
+            self.vendor_profile.vendor_orders.filter(
+                created_at__gte=self.billing_cycle_starts,
+                paid_at__isnull=False,
+            )
+            .exclude(status__iexact="cancelled")
+            .count()
+        )
 
     @property                                                                                                                      
     def can_accept_orders(self):                                                                                                   

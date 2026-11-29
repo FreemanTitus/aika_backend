@@ -17,10 +17,11 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
-from .utils import (
-    ensure_merchant_trial_on_approval,
-    evaluate_merchant_subscription_or_trial,
-)
+
+
+
+TRIAL_MAX_PRODUCTS = 25
+TRIAL_MAX_ORDERS = 25
 
 
 class MerchantProfile(models.Model):
@@ -38,6 +39,7 @@ class MerchantProfile(models.Model):
         APPAREL = 'apparel', 'Clothing & Apparel'
         HOME_APPLIANCES = 'appliances', 'Home Appliances'
         BEAUTY = 'beauty', 'Beauty & Cosmetics'
+
 
     id = models.CharField(primary_key=True, max_length=20, editable=False)
     user = models.OneToOneField(
@@ -152,12 +154,46 @@ class MerchantProfile(models.Model):
 
     @property
     def can_accept_orders(self) -> bool:
-        return bool(
+        if not (
             self.is_approved
             and self.is_active_store
             and self.has_active_access
             and self.is_currently_open
-        )
+        ):
+            return False
+
+        # 1. If on an active paid VendorSubscription, enforce its plan's monthly order limit
+        sub = self.active_subscription
+        if sub and sub.has_valid_access:
+            return sub.can_accept_orders
+
+        # 2. If on the 30-day free trial, enforce the 25-order trial cap
+        if self.is_on_active_trial:
+            cycle_start = self.trial_started_at or (timezone.now() - timedelta(days=30))
+            trial_orders = self.vendor_orders.filter(
+                created_at__gte=cycle_start,
+                is_paid=True,
+            ).count()
+            return trial_orders < self.TRIAL_MAX_ORDERS
+
+        # 3. Legacy MerchantProfile.is_subscribed fallback
+        return True
+
+    @property
+    def can_add_product(self) -> bool:
+        sub = self.active_subscription
+        if sub and sub.has_valid_access:
+            return sub.can_add_product
+
+        if self.is_on_active_trial:
+            return self.products.count() < self.TRIAL_MAX_PRODUCTS
+
+        return False
+
+    @property
+    def is_featured_on_landing(self) -> bool:
+        sub = self.active_subscription
+        return bool(sub and sub.has_featured_placement)
 
     def recalculate_ratings(self):
         """Recalculates aggregate star counts and average rating score."""
