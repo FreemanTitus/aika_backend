@@ -365,8 +365,9 @@ FLW_TEST_CLIENT_ID=config("FLW_TEST_CLIENT_ID", default="")
 FLW_TEST_CLIENT_SECRET=config("FLW_TEST_CLIENT_SECRET", default="")
 
 # Captcha (Cloudflare Turnstile) and KYC provider. Leave empty to disable.
-TURNSTILE_SECRET_KEY = config("TURNSTILE_SECRET_KEY", default="")
-KYC_API_SECRET_KEY = config("KYC_API_SECRET_KEY", default="")
+if not DEBUG:
+    TURNSTILE_SECRET_KEY = config("TURNSTILE_SECRET_KEY", default="")
+    KYC_API_SECRET_KEY = config("KYC_API_SECRET_KEY", default="")
 
 # Number of reverse proxies in front of Django that append to X-Forwarded-For.
 # 0 = trust REMOTE_ADDR only (cannot be spoofed). Set to 1 behind nginx/ngrok/etc.
@@ -389,7 +390,10 @@ OPAY_SECRET_KEY = config("OPAY_SECRET_KEY")
 OPAY_PUBLIC_KEY = config("OPAY_PUBLIC_KEY")
 OPAY_MERCHANT_ID = config("OPAY_MERCHANT_ID")
 
-
+MONNIFY_SECRET_KEY = config("MONNIFY_SECRET_KEY")
+MONNIFY_API_KEY = config("MONNIFY_API_KEY")
+MONNIFY_BASE_URL = config("MONNIFY_BASE_URL")
+MONNIFY_CONTRACT_CODE = config("MONNIFY_CONTRACT_CODE")
 
 VAPID_PRIVATE_KEY = config("VAPID_PRIVATE_KEY")
 VAPID_PUBLIC_KEY = config("VAPID_PUBLIC_KEY")

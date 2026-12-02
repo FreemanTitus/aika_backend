@@ -1,6 +1,8 @@
 import os
+import re
 from django.db import models
-from django.core.validators import MinValueValidator, MaxValueValidator
+from django.core.validators import MinValueValidator, MaxValueValidator, RegexValidator
+from django.core.exceptions import ValidationError
 from django.conf import settings
 from django.utils.text import slugify
 from datetime import timedelta
@@ -11,17 +13,14 @@ from .utils import (
 )
 
 
-from datetime import timedelta
-from django.conf import settings
-from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
-from django.utils import timezone
-
-
-
-
 TRIAL_MAX_PRODUCTS = 25
 TRIAL_MAX_ORDERS = 25
+
+cac_validator = RegexValidator(
+    regex=r"^(RC|BN|IT|LP|LLP)\s?-?\d{5,10}$",
+    message="Enter a valid CAC number (e.g., RC123456 or BN987654).",
+    flags=re.IGNORECASE,
+)
 
 
 class MerchantProfile(models.Model):
@@ -65,9 +64,10 @@ class MerchantProfile(models.Model):
     is_cac_registered = models.BooleanField(default=False)
     cac_reg_number = models.CharField(
         max_length=15, 
-        help_text="CAC Number",
-        null=True,
-        blank=True
+        validators=[cac_validator],
+        default="",
+        blank=True,
+        help_text="Nigerian CAC registration number (RC, BN, IT, LP, or LLP).",
     )
     # PAYSTACK SPLIT PAYMENTS
     paystack_subaccount_code = models.CharField(
@@ -195,6 +195,7 @@ class MerchantProfile(models.Model):
         sub = self.active_subscription
         return bool(sub and sub.has_featured_placement)
 
+
     def recalculate_ratings(self):
         """Recalculates aggregate star counts and average rating score."""
         reviews = self.reviews.all()
@@ -234,7 +235,46 @@ class MerchantProfile(models.Model):
             if not self.paystack_subaccount_code and hasattr(self, 'settlement_account'):
                 self.settlement_account.create_paystack_subaccount()
 
+        if self.cac_reg_number:
+            self.cac_reg_number = (
+                self.cac_reg_number.strip().upper().replace(" ", "").replace("-", "")
+            )
+
         super().save(*args, **kwargs)
+
+    @property
+    def has_valid_cac(self) -> bool:
+        if not self.cac_reg_number:
+            return False
+        try:
+            cac_validator(self.cac_reg_number)
+            return True
+        except ValidationError:
+            return False
+    
+    @property
+    def is_verified(self) -> bool:
+        """
+        True when:
+        1. Admin has approved the vendor (is_approved=True)
+        2. Vendor has a valid CAC registration number on file
+        3. Vendor has an active, unexpired paid subscription
+        """
+        if not self.is_approved or not self.has_valid_cac:
+            return False
+
+        # Adjust `subscription` to match your actual OneToOne / ForeignKey relation
+        sub = getattr(self, "subscription", None)
+        if not sub or not getattr(sub, "is_active", False):
+            return False
+
+        if sub.subscription_expires_at and sub.subscription_expires_at <= timezone.now():
+            return False
+
+        if not sub.plan or sub.plan.price <= 0:
+            return False
+
+        return True
 
     def __str__(self):
         return f"{self.company_name} ({self.get_business_type_display() or 'Individual Account'})"

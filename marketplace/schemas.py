@@ -17,6 +17,13 @@ CategoryLiteral = Literal[
     "general",
 ]
 
+
+class VendorPublicOut(Schema):
+    id: str
+    business_name: str
+    cac_number: str = ""
+    is_verified: bool = False  # Django Ninja resolves @property automatically
+
 class QuoteRequestInput(Schema):
     latitude: Optional[float] = None
     longitude: Optional[float] = None

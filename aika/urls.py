@@ -21,7 +21,7 @@ from publics.api import router as public_router
 from messaging.api import router as messaging_router
 from support.api import router as support_router
 from cart.api import router as cart_router
-
+from core.career_api import router as career_router
 from django.contrib.admin.views.decorators import staff_member_required
 
 
@@ -33,6 +33,8 @@ api = NinjaAPI(
     version="1.0.0",
     docs_decorator=staff_member_required
 )
+
+
 # Register the accounts router with the main API instance
 api.add_router("auth/", accounts_router)
 api.add_router("admin/", admin_router)
@@ -52,7 +54,7 @@ api.add_router("public/", public_router)
 api.add_router("support/", messaging_router)
 api.add_router("agent/", support_router)
 api.add_router("cart/", cart_router)
-
+api.add_router("careers/", career_router)
 
 urlpatterns = [
     path('adminPanel/', admin.site.urls),

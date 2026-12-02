@@ -13,8 +13,18 @@ class ProfileSummarySchema(Schema):
     """Serializes the core merchant profile configuration tracking variables."""
     company_name: str
     business_type: str
-    is_approved: bool
+    cac_number: str = ""
+    is_approved: bool = False
+    is_verified: bool = False
     wallet_balance: float
+
+
+class VendorOut(Schema):
+    id: str
+    company_name: str
+    cac_number: str = ""
+    is_approved: bool = False
+    is_verified: bool = False
 
 
 class MetricSummarySchema(Schema):
@@ -46,7 +56,6 @@ class DashboardDataEnvelope(Schema):
     business_profile: ProfileSummarySchema
     metrics: MetricSummarySchema
     recent_orders: List[OrderRowSchema]
-
 
 class MerchantDashboardResponse(Schema):
     """
@@ -102,7 +111,6 @@ class ActiveOrdersListSchema(Schema):
     status: str
     active_orders: List[MerchantOrderLogisticsSchema]
 
-
 class UpdateBusinessProfileInput(Schema):
     """
     Validates and unpacks incoming form parameters at the routing gateway.
@@ -146,7 +154,6 @@ class BusinessProfileResponse(Schema):
     hero_image: Optional[str] = None
     opening_time: str = ""
     closing_time: str = ""
-
 
 class SubCategoryDetail(Schema):
     id: int
@@ -234,13 +241,11 @@ class CoordinateUpdatePayload(Schema):
             raise ValueError('Longitude must range strictly between -180.0 and 180.0 degrees.')
         return v
 
-
 class ShippingPreferenceInput(Schema):
     fulfillment_type: str = Field(..., pattern=r"^(platform|self|hybrid)$")
     allow_nationwide: bool = False
     self_delivery_fee: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("1000000"), decimal_places=2)
     
-
 class MerchantDashboardTransactionItemSchema(Schema):
     id: str
     order_id: str
@@ -252,7 +257,6 @@ class MerchantDashboardTransactionItemSchema(Schema):
     balance_bucket: str  # "escrow" | "available"
     status_label: str    # "Pending (In Escrow)" | "Available"
     created_at: Optional[datetime] = None
-
 
 class MerchantDashboardTransactionsOutSchema(Schema):
     status: str = "success"

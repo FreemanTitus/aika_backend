@@ -358,4 +358,21 @@ class DeliveryConfigUpdateIn(Schema):
     casual_platform_percentage: Decimal = None
 
 
-    
+# whitelist
+class CareerWaitlistItemOut(Schema):
+    id: int
+    full_name: str
+    email: str
+    track: str
+    notified: bool
+    created_at: datetime
+
+
+class CareerWaitlistListOut(Schema):
+    total: int
+    unnotified_count: int
+    items: List[CareerWaitlistItemOut]
+
+
+class CareerWaitlistPatchIn(Schema):
+    notified: bool

@@ -85,3 +85,33 @@ class DeliveryConfig(models.Model):
 
     def __str__(self):
         return f"Delivery Config (FT Rider Rate: ₦{self.full_time_rider_earning} | Casual Platform Cut: {self.casual_platform_percentage}%)"
+
+
+class CareerWaitlist(models.Model):
+    class Track(models.TextChoices):
+        ENGINEERING = "Engineering & Product", "Engineering & Product"
+        OPERATIONS = "City Operations & Fleet", "City Operations & Fleet"
+        MARKETING = "Marketing & Brand Growth", "Marketing & Brand Growth"
+        SUPPORT = "Customer & Rider Support", "Customer & Rider Support"
+
+    full_name = models.CharField(max_length=150, blank=True, default="")
+    email = models.EmailField(db_index=True)
+    track = models.CharField(
+        max_length=64,
+        choices=Track.choices,
+        default=Track.ENGINEERING,
+    )
+    notified = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["email", "track"],
+                name="unique_career_waitlist_email_track",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.email} — {self.track}"

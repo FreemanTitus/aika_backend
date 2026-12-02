@@ -3,6 +3,7 @@ import logging
 from django.shortcuts import get_object_or_404
 from typing import List, Optional
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.db.models.deletion import ProtectedError
 from ninja import Router, Query, File, Form
 from ninja.files import UploadedFile
@@ -27,7 +28,7 @@ from .schemas import (AdminDashboardResponseSchema,
     SubscriptionPlanOutSchema, AdminProfitResponseSchema, ProductUpdateSchema,
     RiderPayoutAuditOut, AgentListResponseOut, LocationCreateInput, LocationResponse,
     SubscriptionPlanUpdateSchema, PlatformSettingCreateSchema, PlatformSettingOutSchema,
-    DeliveryConfigOut, DeliveryConfigUpdateIn, LocationUpdateInput
+    DeliveryConfigOut, DeliveryConfigUpdateIn, LocationUpdateInput, CareerWaitlistListOut, CareerWaitlistItemOut, CareerWaitlistPatchIn
 )
 from order.models import Order
 from merchant.models import MerchantProfile
@@ -41,7 +42,7 @@ from payment.models import (
     SubscriptionPlan, MarketplaceTransaction, SubscriptionInvoice, VendorSubscription
 )
 from accounts.security import RequireRole
-from core.models import PlatformSetting, DeliveryConfig
+from core.models import PlatformSetting, DeliveryConfig, CareerWaitlist
 from payment.schemas import VendorSubscriptionDetailOut
 from staff.schemas import ReassignOrderSchema
 from accounts.utils import JWTAuth
@@ -465,8 +466,6 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
     """
     _require_admin(request.auth)
 
-    user = request.auth
-    
     try:
         vendor = MerchantProfile.objects.get(id=vendor_id)
     except MerchantProfile.DoesNotExist:
@@ -476,10 +475,12 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
     channel_layer = get_channel_layer()
 
     with transaction.atomic():
-        if action_type == 'approve':
+        if action_type == "approve":
             vendor.is_approved = True
-            vendor.save()
-            
+            vendor.save(update_fields=["is_approved"])
+
+            verified_status = vendor.is_verified
+
             if channel_layer:
                 async_to_sync(channel_layer.group_send)(
                     f"vendor_{vendor.id}",
@@ -488,21 +489,25 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
                         "payload": {
                             "event": "approval_update",
                             "is_approved": True,
+                            "is_verified": verified_status,
                             "title": "Verification Approved",
-                            "message": f"Congratulations! TechForge administrators have verified your business profile credentials."
-                        }
-                    }
+                            "message": (
+                                "Congratulations! Aika administrators have verified your business profile credentials."
+                            ),
+                        },
+                    },
                 )
             return 200, {
                 "success": True,
-                "message": f"Corporate clearing confirmed! {vendor.company_name} has been verified.",
-                "is_approved": True
+                "message": f"Corporate clearing confirmed! {vendor.company_name} has been approved.",
+                "is_approved": True,
+                "is_verified": verified_status,
             }
-            
-        elif action_type == 'unapprove':
+
+        elif action_type == "unapprove":
             vendor.is_approved = False
-            vendor.save()
-            
+            vendor.save(update_fields=["is_approved"])
+
             if channel_layer:
                 async_to_sync(channel_layer.group_send)(
                     f"vendor_{vendor.id}",
@@ -511,50 +516,77 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
                         "payload": {
                             "event": "approval_update",
                             "is_approved": False,
+                            "is_verified": False,
                             "title": "Verification Suspended",
-                            "message": "Your corporate clearance profile status has been recalled for audit reviews."
-                        }
-                    }
+                            "message": "Your corporate clearance profile status has been recalled for audit reviews.",
+                        },
+                    },
                 )
             return 200, {
                 "success": True,
                 "message": f"Operational authority revoked. {vendor.company_name} verification status is now suspended.",
-                "is_approved": False
+                "is_approved": False,
+                "is_verified": False,
             }
         else:
             return 400, {"detail": "Malformed pipeline payload action rejected."}
         
 @router.delete("/vendors/{vendor_id}", response={200: dict, 400: dict, 403: dict, 404: dict})
+@log_system_action(
+    action_name="DELETE_VENDOR",
+    target_getter=lambda req, vendor_id, **kw: f"Merchant Profile #{vendor_id}",
+)
 def delete_vendor_profile(request, vendor_id: str):
     """
-    Permanently purges a vendor profile and its linked user account from the system ledger.
+    Permanently purges an unused vendor profile and its linked user account.
+    Vendors with historical orders, payouts, or ledger records are blocked by ProtectedError
+    and should be suspended via /toggle-suspension instead.
     """
     _require_admin(request.auth)
+    admin_user = request.auth or request.user
+    admin_identifier = f"{getattr(admin_user, 'email', 'unknown')} (ID: {getattr(admin_user, 'id', 'N/A')})"
 
     try:
         vendor = MerchantProfile.objects.select_related("user").get(id=vendor_id)
     except MerchantProfile.DoesNotExist:
         return 404, {"detail": "Vendor entity not found."}
 
-    user = getattr(vendor, "user", None)
-
-    company_identifier = vendor.company_name or (user.email if user else str(vendor.id))
+    user_id = getattr(vendor.user, "id", None)
+    vendor_email = getattr(vendor.user, "email", "")
+    company_identifier = vendor.company_name or vendor_email or str(vendor.id)
 
     try:
         with transaction.atomic():
-            if user:
-                user.delete()
             vendor.delete()
-            return 200, {
-                "success": True,
-                "message": f"Data purge sequence complete. {company_identifier} has been entirely deleted from the system ledger.",
-            }
-    except ProtectedError:
-        return 400, {
-            "detail": f"Cannot delete {company_identifier} because active orders, payouts, or ledger records are still linked to this vendor."
+            if user_id:
+                type(vendor.user).objects.filter(id=user_id).delete()
+
+        logger.warning(
+            "Admin %s permanently deleted vendor '%s' (vendor_id=%s, user_id=%s, email=%s)",
+            admin_identifier,
+            company_identifier,
+            vendor_id,
+            user_id,
+            vendor_email,
+        )
+
+        return 200, {
+            "success": True,
+            "message": f"{company_identifier} has been permanently deleted.",
         }
-    except Exception as e:
-        return 400, {"detail": f"Critical anomaly blocked anchor destruction sequence: {str(e)}"}
+    except ProtectedError:
+        logger.info(
+            "Admin %s attempted to delete vendor '%s' (vendor_id=%s), blocked by ProtectedError",
+            admin_identifier,
+            company_identifier,
+            vendor_id,
+        )
+        return 400, {
+            "detail": (
+                f"Cannot permanently delete {company_identifier} because orders, payouts, or ledger "
+                f"records are linked to this vendor. Suspend the store instead to preserve financial history."
+            )
+        }
 
 @router.post("/vendors/{vendor_id}/toggle-suspension")
 @log_system_action(
@@ -566,9 +598,7 @@ def admin_toggle_vendor_suspension(request, vendor_id: str):
     Allows administrators or superusers to toggle the operational store status.
     """
     _require_admin(request.auth)
-
-    user = request.auth or request.user
-
+    
     try:
         vendor = MerchantProfile.objects.get(id=vendor_id)
         current_state = getattr(vendor, 'is_active_store', True)
@@ -1611,3 +1641,42 @@ def update_delivery_config(request, payload: DeliveryConfigUpdateIn):
         "casual_platform_percentage": config.casual_platform_percentage,
         "updated_at": config.updated_at.isoformat()
     }
+
+# whitelist
+@router.get("/careers/waitlist", response={200: CareerWaitlistListOut, 403: dict})
+def list_career_waitlist(request,track: Optional[str] = None, notified: Optional[bool] = None, q: Optional[str] = None):
+
+    _require_admin(request.auth)
+
+    qs = CareerWaitlist.objects.all()
+
+    if track:
+        qs = qs.filter(track=track)
+    if notified is not None:
+        qs = qs.filter(notified=notified)
+    if q:
+        search = q.strip()
+        qs = qs.filter(Q(email__icontains=search) | Q(full_name__icontains=search))
+
+    return 200, {
+        "total": CareerWaitlist.objects.count(),
+        "unnotified_count": CareerWaitlist.objects.filter(notified=False).count(),
+        "items": list(qs),
+    }
+
+@router.patch("/careers/waitlist/{entry_id}", response={200: CareerWaitlistItemOut, 404: dict})
+def update_career_waitlist_status(request, entry_id: int, payload: CareerWaitlistPatchIn):
+    _require_admin(request.auth)
+
+    entry = get_object_or_404(CareerWaitlist, pk=entry_id)
+    entry.notified = payload.notified
+    entry.save(update_fields=["notified"])
+    return 200, entry
+
+@router.delete("/careers/waitlist/{entry_id}", response={200: dict, 404: dict})
+def delete_career_waitlist_entry(request, entry_id: int):
+    _require_admin(request.auth)
+
+    entry = get_object_or_404(CareerWaitlist, pk=entry_id)
+    entry.delete()
+    return 200, {"success": True}

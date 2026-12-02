@@ -3,7 +3,7 @@ from django.contrib import admin, messages
 from django.core.cache import cache
 from django.http import HttpResponseRedirect
 from django.urls import reverse
-from .models import PlatformSetting, DeliveryConfig
+from .models import PlatformSetting, DeliveryConfig, CareerWaitlist
 
 
 class SingletonModelAdmin(admin.ModelAdmin):
@@ -77,3 +77,17 @@ class DeliveryConfigAdmin(SingletonModelAdmin):
             "Delivery configuration updated.",
             level=messages.SUCCESS,
         )
+
+
+@admin.register(CareerWaitlist)
+class CareerWaitlistAdmin(admin.ModelAdmin):
+    list_display = ("email", "full_name", "track", "notified", "created_at")
+    list_filter = ("track", "notified", "created_at")
+    search_fields = ("email", "full_name")
+    ordering = ("-created_at",)
+    readonly_fields = ("created_at",)
+    actions = ["mark_as_notified"]
+
+    @admin.action(description="Mark selected entries as notified")
+    def mark_as_notified(self, request, queryset):
+        queryset.update(notified=True)
