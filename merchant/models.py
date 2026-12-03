@@ -13,9 +13,6 @@ from .utils import (
 )
 
 
-TRIAL_MAX_PRODUCTS = 25
-TRIAL_MAX_ORDERS = 25
-
 cac_validator = RegexValidator(
     regex=r"^(RC|BN|IT|LP|LLP)\s?-?\d{5,10}$",
     message="Enter a valid CAC number (e.g., RC123456 or BN987654).",
@@ -27,6 +24,9 @@ class MerchantProfile(models.Model):
     """
     Handles profiles for any registered entity (Restaurants, E-commerce vendors, etc.)
     """
+    TRIAL_MAX_PRODUCTS = 25
+    TRIAL_MAX_ORDERS = 25
+
     class BusinessType(models.TextChoices):
         RESTAURANT = 'restaurant', 'Restaurant'
         E_COMMERCE = 'e_commerce', 'E-commerce Vendor'
@@ -170,10 +170,14 @@ class MerchantProfile(models.Model):
         # 2. If on the 30-day free trial, enforce the 25-order trial cap
         if self.is_on_active_trial:
             cycle_start = self.trial_started_at or (timezone.now() - timedelta(days=30))
-            trial_orders = self.vendor_orders.filter(
-                created_at__gte=cycle_start,
-                is_paid=True,
-            ).count()
+            trial_orders = (
+                self.vendor_orders.filter(
+                    created_at__gte=cycle_start,
+                    paid_at__isnull=False,
+                )
+                .exclude(status__iexact="cancelled")
+                .count()
+            )
             return trial_orders < self.TRIAL_MAX_ORDERS
 
         # 3. Legacy MerchantProfile.is_subscribed fallback
@@ -227,17 +231,24 @@ class MerchantProfile(models.Model):
         ])
 
     def save(self, *args, **kwargs):
+        trial_granted = False
         if self.is_approved:
-            # Grant 7-day free trial once upon approval if no active subscription/trial exists
-            ensure_merchant_trial_on_approval(self, days=7)
+            trial_granted = ensure_merchant_trial_on_approval(self, days=30)
 
-            # Automatically trigger Paystack subaccount creation upon admin approval
             if not self.paystack_subaccount_code and hasattr(self, 'settlement_account'):
                 self.settlement_account.create_paystack_subaccount()
 
         if self.cac_reg_number:
             self.cac_reg_number = (
                 self.cac_reg_number.strip().upper().replace(" ", "").replace("-", "")
+            )
+
+        # If update_fields was passed and trial fields were set, include them in the update
+        if trial_granted and "update_fields" in kwargs and kwargs["update_fields"] is not None:
+            kwargs["update_fields"] = list(
+                set(kwargs["update_fields"]).union(
+                    {"trial_started_at", "trial_ends_at", "has_used_free_trial"}
+                )
             )
 
         super().save(*args, **kwargs)
@@ -275,6 +286,8 @@ class MerchantProfile(models.Model):
             return False
 
         return True
+
+    
 
     def __str__(self):
         return f"{self.company_name} ({self.get_business_type_display() or 'Individual Account'})"

@@ -144,11 +144,16 @@ class VendorSubscription(models.Model):
     #Linked plan relationship tier
     plan = models.ForeignKey(SubscriptionPlan, on_delete=models.SET_NULL, null=True, blank=True)
     is_active = models.BooleanField(default=False)
+    is_trial = models.BooleanField(default=False)
     subscription_expires_at = models.DateTimeField(null=True, blank=True)
     
     def __str__(self):
         return f"{self.vendor_profile.user.username} - {self.plan.name if self.plan else 'No Active Plan'}"
 
+    @property
+    def is_trial_active(self):
+        return self.is_trial and self.has_valid_access
+    
     @property
     def has_valid_access(self):
         """Checks if the subscription is active and not expired."""
@@ -175,20 +180,15 @@ class VendorSubscription(models.Model):
             .count()
         )
 
-    @property                                                                                                                      
-    def can_accept_orders(self):                                                                                                   
-        """                                                                                                                        
-        Validates both active subscription and plan monthly order threshold.                                                       
-        """                                                                                                                        
-        if not self.has_valid_access or not self.plan:                                                                             
-            return False                                                                                                           
-                                                                                                                                    
-        # Unlimited orders plan (e.g. Pro / Enterprise)                                                                            
-        if self.plan.is_unlimited_orders:                                                                                          
-            return True                                                                                                            
-                                                                                                                                    
-        # Check current order count against tier limit (e.g. 100 for Basic)                                                        
-        return self.get_orders_this_cycle_count() < self.plan.max_monthly_orders                                                   
+    @property
+    def can_accept_orders(self):
+        if not self.has_valid_access:
+            return False
+        if not self.plan:
+            return self.is_trial  # Allow orders during a plan-less free trial
+        if self.plan.is_unlimited_orders:
+            return True
+        return self.get_orders_this_cycle_count() < self.plan.max_monthly_orders                                                 
                                                                                                                                     
     @property                                                                                                                      
     def remaining_orders(self):                                                                                                    
@@ -208,18 +208,13 @@ class VendorSubscription(models.Model):
 
     @property
     def can_add_product(self):
-        """
-        Validates whether the vendor can add more products based on their subscription tier limit.
-        """
-        if not self.has_valid_access or not self.plan:
+        if not self.has_valid_access:
             return False
-
-        # Unlimited products if limit is None
+        if not self.plan:
+            return self.is_trial  # Allow adding products during a plan-less free trial
         if self.plan.max_products is None:
             return True
-
-        current_product_count = self.vendor_profile.products.count()
-        return current_product_count < self.plan.max_products
+        return self.vendor_profile.products.count() < self.plan.max_products
 
     @property
     def days_until_expiry(self):
@@ -257,6 +252,16 @@ class VendorSubscription(models.Model):
         self.is_active = True
         self.subscription_expires_at = base_time + timedelta(days=effective_days)
         self.save(update_fields=["plan", "is_active", "subscription_expires_at"])
+
+    
+    def start_free_trial(self, trial_plan=None, days=30):
+        """Starts a 30-day free trial once per vendor."""
+        now = timezone.now()
+        self.plan = trial_plan
+        self.is_active = True
+        self.is_trial = True
+        self.subscription_expires_at = now + timedelta(days=days)
+        self.save(update_fields=["plan", "is_active", "is_trial", "subscription_expires_at"])
 
 
 class SubscriptionReminderLog(models.Model):

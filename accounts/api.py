@@ -467,7 +467,7 @@ def register_rider_api(
 @router.post("/register/business", response={201: RegistrationResponse})
 def register_business_api(request, data: BusinessRegistrationInput):
     response_data = execute_registration(db_register_business, data)
-    response_data["message"] = "Merchant registration submitted for approval!"
+    response_data["message"] = "Vendor registration submitted for approval!"
     send_business_welcome_email(data.email, data.company_name)
     return 201, response_data
 

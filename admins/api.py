@@ -32,6 +32,7 @@ from .schemas import (AdminDashboardResponseSchema,
 )
 from order.models import Order
 from merchant.models import MerchantProfile
+from merchant.utils import ensure_merchant_trial_on_approval
 from marketplace.models import MarketplaceOrder, VariantOption, Product
 from customers.models import IndividualProfile, FrequentlyAskedQuestion
 from customers.schemas import FAQSchema
@@ -477,9 +478,20 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
     with transaction.atomic():
         if action_type == "approve":
             vendor.is_approved = True
-            vendor.save(update_fields=["is_approved"])
+            trial_granted = ensure_merchant_trial_on_approval(vendor, days=30)
+
+            fields_to_update = ["is_approved"]
+            if trial_granted:
+                fields_to_update.extend([
+                    "trial_started_at",
+                    "trial_ends_at",
+                    "has_used_free_trial",
+                ])
+
+            vendor.save(update_fields=fields_to_update)
 
             verified_status = vendor.is_verified
+            trial_status = vendor.subscription_or_trial_status
 
             if channel_layer:
                 async_to_sync(channel_layer.group_send)(
@@ -490,6 +502,8 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
                             "event": "approval_update",
                             "is_approved": True,
                             "is_verified": verified_status,
+                            "is_on_trial": trial_status.is_on_trial,
+                            "trial_days_remaining": trial_status.trial_days_remaining,
                             "title": "Verification Approved",
                             "message": (
                                 "Congratulations! Aika administrators have verified your business profile credentials."
@@ -502,6 +516,8 @@ def toggle_vendor_approval(request, vendor_id: str, payload: ToggleApprovalSchem
                 "message": f"Corporate clearing confirmed! {vendor.company_name} has been approved.",
                 "is_approved": True,
                 "is_verified": verified_status,
+                "is_on_trial": trial_status.is_on_trial,
+                "trial_days_remaining": trial_status.trial_days_remaining,
             }
 
         elif action_type == "unapprove":
