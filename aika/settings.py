@@ -344,8 +344,8 @@ MAILERS = {
         "OPTIONS": {
             "host": config("EMAIL_HOST", default="mail.useaika.ng"),
             "port": config("EMAIL_PORT", default=465, cast=int),
-            "use_tls": True,
-            "use_ssl": False,
+            "use_tls": config("USE_TLS", default=False, cast=bool),
+            "use_ssl":config("USE_SSL", default=True, cast=bool),
             "username": config("EMAIL_HOST_USER"),
             "password": config("EMAIL_HOST_PASSWORD"),   # required: never commit it
         },
