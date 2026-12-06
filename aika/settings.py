@@ -337,17 +337,18 @@ MEDIA_ROOT = BASE_DIR / 'media'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
+EMAIL_PORT = config("EMAIL_PORT", default=465, cast=int)
+
 MAILERS = {
-    'default': {
-        # 'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-        'BACKEND': 'django.core.mail.backends.smtp.EmailBackend',
+    "default": {
+        "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
         "OPTIONS": {
-            "host": config("EMAIL_HOST", default="mail.useaika.ng"),
-            "port": config("EMAIL_PORT", default=465, cast=int),
-            "use_tls": config("USE_TLS", default=False, cast=bool),
-            "use_ssl":config("USE_SSL", default=True, cast=bool),
+            "host": config("EMAIL_HOST", default="lcukvjueu.truehost-cloud.ng"),
+            "port": EMAIL_PORT,
+            "use_ssl": EMAIL_PORT == 465,
+            "use_tls": EMAIL_PORT == 587,
             "username": config("EMAIL_HOST_USER"),
-            "password": config("EMAIL_HOST_PASSWORD"),   # required: never commit it
+            "password": config("EMAIL_HOST_PASSWORD"),
         },
     },
 }
