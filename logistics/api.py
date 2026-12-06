@@ -2,6 +2,8 @@ import math
 import logging
 from django.conf import settings
 from ninja import Router
+from django.utils import timezone
+from typing import Optional
 from ninja.errors import HttpError
 from django.db import transaction
 from channels.layers import get_channel_layer
@@ -34,80 +36,130 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     a = max(0.0, min(1.0, a))
     return 2 * radius_km * math.asin(math.sqrt(a))
 
+@router.get("/live-riders")
+def get_live_riders(request, hub_id: Optional[int] = None, active_only: bool = False):
+    """
+    Returns current GPS coordinates for riders so the admin tracking map
+    can render immediately on load and stay synced alongside WebSocket updates.
+    """
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        raise HttpError(401, "Authentication credentials required.")
+
+    is_admin = bool(
+        getattr(user, "is_staff", False)
+        or getattr(user, "is_superuser", False)
+        or getattr(user, "role", None) in {"admin", "superadmin", "dispatcher", "hub_manager"}
+    )
+    if not is_admin:
+        raise HttpError(403, "Access restricted to administrators.")
+
+    qs = (
+        RiderLocation.objects.select_related("rider", "rider__user", "rider__user__base_location")
+        .exclude(latitude__isnull=True)
+        .exclude(longitude__isnull=True)
+    )
+
+    if hub_id is not None:
+        qs = qs.filter(rider__user__base_location_id=hub_id)
+
+    if active_only:
+        qs = qs.exclude(rider__status="offline")
+
+    now = timezone.now()
+    riders_data = []
+
+    for loc in qs:
+        rider = loc.rider
+        r_user = getattr(rider, "user", None)
+        hub = getattr(r_user, "base_location", None)
+        age_seconds = max(0, int((now - loc.updated_at).total_seconds())) if loc.updated_at else None
+
+        riders_data.append({
+            "rider_id": rider.id,
+            "rider_name": getattr(rider, "full_name", None) or getattr(r_user, "email", f"Rider #{rider.id}"),
+            "phone": getattr(r_user, "phone_number", None) or getattr(rider, "phone_number", None),
+            "status": getattr(rider, "status", "unknown"),
+            "base_location_id": hub.id if hub else None,
+            "base_location": str(hub.name) if hub else None,
+            "latitude": float(loc.latitude),
+            "longitude": float(loc.longitude),
+            "age_seconds": age_seconds,
+            "is_stale": age_seconds is not None and age_seconds > 120,
+            "updated_at": loc.updated_at.isoformat() if loc.updated_at else None,
+        })
+
+    return {
+        "status": "success",
+        "count": len(riders_data),
+        "data": riders_data,
+    }
+
 
 @router.post("/update-location")
 def update_rider_location(request, payload: LocationUpdateSchema):
-    user = getattr(request, 'auth', None) or getattr(request, 'user', None)
+    user = getattr(request, "auth", None) or getattr(request, "user", None)
 
     if not user or not user.is_authenticated:
         raise HttpError(401, "Authentication credentials required.")
 
-    if getattr(user, 'role', None) != 'rider' and not getattr(user, 'is_staff', False):
+    if getattr(user, "role", None) != "rider" and not getattr(user, "is_staff", False):
         raise HttpError(403, "Access restricted to delivery riders.")
 
     try:
-        rider_profile = RiderProfile.objects.select_related('user__base_location').get(user=user)
+        rider_profile = RiderProfile.objects.select_related("user__base_location").get(user=user)
     except RiderProfile.DoesNotExist:
         raise HttpError(404, "Rider profile not found for this user account.")
 
-    base_location = getattr(rider_profile.user, 'base_location', None)
-    max_coverage_km = float(getattr(base_location, 'coverage_radius_km', 0) or 50.0)
+    # Anchor strictly to the rider's registered base_location (never auto-switch hubs)
+    base_location = getattr(rider_profile.user, "base_location", None)
+    if not base_location:
+        raise HttpError(
+            403,
+            "No registered base location is assigned to your account. Contact support or an administrator.",
+        )
+
+    max_coverage_km = float(getattr(base_location, "coverage_radius_km", 0) or 50.0)
     within_coverage = True
 
-    if base_location:
-        hub_lat = getattr(base_location, 'latitude', None)
-        hub_lng = getattr(base_location, 'longitude', None)
-        if hub_lat is not None and hub_lng is not None and not getattr(settings, 'DEBUG', False):
-            distance_km = _haversine_km(hub_lat, hub_lng, payload.latitude, payload.longitude)
-            if distance_km > max_coverage_km:
-                within_coverage = False
-                logger.warning(
-                    "Rider %s blocked outside %s hub (%.1f km > %.1f km)",
-                    user.email,
-                    base_location.name,
-                    distance_km,
-                    max_coverage_km,
-                )
-                raise HttpError(
-                    403,
-                    f"Current GPS location is outside your assigned {base_location.name} coverage region ({distance_km:.1f} km away)."
-                )
-    else:
-        if hasattr(CoverageArea, 'latitude') and hasattr(CoverageArea, 'longitude'):
-            nearest_hub = None
-            nearest_dist = None
-            for hub in CoverageArea.objects.exclude(latitude__isnull=True, longitude__isnull=True):
-                dist = _haversine_km(hub.latitude, hub.longitude, payload.latitude, payload.longitude)
-                hub_radius = float(getattr(hub, 'coverage_radius_km', 0) or 50.0)
-                if dist <= hub_radius and (nearest_dist is None or dist < nearest_dist):
-                    nearest_hub = hub
-                    nearest_dist = dist
-
-            if nearest_hub:
-                base_location = nearest_hub
-                CustomUser.objects.filter(pk=user.pk).update(base_location=nearest_hub)
-            elif not getattr(settings, 'DEBUG', False):
-                raise HttpError(403, "No active regional delivery hub covers your current GPS location.")
+    hub_lat = getattr(base_location, "latitude", None)
+    hub_lng = getattr(base_location, "longitude", None)
+    if hub_lat is not None and hub_lng is not None and not getattr(settings, "DEBUG", False):
+        distance_km = _haversine_km(hub_lat, hub_lng, payload.latitude, payload.longitude)
+        if distance_km > max_coverage_km:
+            within_coverage = False
+            logger.warning(
+                "Rider %s blocked outside registered %s hub (%.1f km > %.1f km)",
+                user.email,
+                base_location.name,
+                distance_km,
+                max_coverage_km,
+            )
+            raise HttpError(
+                403,
+                f"Current GPS location is outside your registered {base_location.name} coverage region ({distance_km:.1f} km away).",
+            )
 
     loc, _ = RiderLocation.objects.update_or_create(
         rider=rider_profile,
         defaults={
-            'latitude': payload.latitude,
-            'longitude': payload.longitude,
-        }
+            "latitude": payload.latitude,
+            "longitude": payload.longitude,
+        },
     )
 
+    # Update live GPS coordinates only—do NOT touch base_location
     CustomUser.objects.filter(pk=user.pk).update(
         latitude=payload.latitude,
         longitude=payload.longitude,
     )
 
-    if rider_profile.status == 'offline' and within_coverage:
-        rider_profile.status = 'available'
-        rider_profile.save(update_fields=['status'])
+    if rider_profile.status == "offline" and within_coverage:
+        rider_profile.status = "available"
+        rider_profile.save(update_fields=["status"])
 
-    hub_id = base_location.id if base_location else None
-    hub_name = str(base_location.name) if base_location else None
+    hub_id = base_location.id
+    hub_name = str(base_location.name)
 
     channel_layer = get_channel_layer()
     ws_message = {
@@ -115,17 +167,17 @@ def update_rider_location(request, payload: LocationUpdateSchema):
         "payload": {
             "event": "rider_location_update",
             "rider_id": rider_profile.id,
-            "rider_name": getattr(rider_profile, 'full_name', None) or user.email,
+            "rider_name": getattr(rider_profile, "full_name", None) or user.email,
+            "rider_status": rider_profile.status,
             "base_location_id": hub_id,
             "base_location": hub_name,
             "latitude": payload.latitude,
             "longitude": payload.longitude,
             "updated_at": loc.updated_at.isoformat(),
-        }
+        },
     }
     async_to_sync(channel_layer.group_send)("admin_tracking_desk", ws_message)
-    if hub_id:
-        async_to_sync(channel_layer.group_send)(f"admin_tracking_desk_{hub_id}", ws_message)
+    async_to_sync(channel_layer.group_send)(f"admin_tracking_desk_{hub_id}", ws_message)
 
     return {
         "status": "success",
@@ -135,6 +187,7 @@ def update_rider_location(request, payload: LocationUpdateSchema):
         "base_location": hub_name,
     }
 
+    
 @router.post("/go-offline")
 def rider_go_offline(request):
     user = getattr(request, 'auth', None) or getattr(request, 'user', None)

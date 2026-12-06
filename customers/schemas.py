@@ -106,16 +106,29 @@ class MarketplaceOrderSchema(Schema):
 
 
 class UnifiedBookingSchema(Schema):
+    booking_type: str
     booking_reference: str
-    booking_type: str  # 'ride' or 'package'
     status: str
-    fare_amount: float
+    status_label: Optional[str] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
     pickup_address: str
     dropoff_address: str
-    created_at: datetime
-    # Optional package-specific fields
+    fare_amount: float
     receiver_name: Optional[str] = None
+    receiver_phone: Optional[str] = None
     package_description: Optional[str] = None
+    is_cash_on_delivery: bool = False
+    cod_amount: float = 0.0
+    assigned_rider_name: Optional[str] = None
+    assigned_rider_phone: Optional[str] = None
+    created_at: str
+
+
+class BookingsListResponse(Schema):
+    status: str
+    count: int
+    data: List[UnifiedBookingSchema]
 
 class FAQSchema(Schema):
     question: str

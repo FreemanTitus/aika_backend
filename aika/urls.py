@@ -38,7 +38,7 @@ api = NinjaAPI(
 # Register the accounts router with the main API instance
 api.add_router("auth/", accounts_router)
 api.add_router("admin/", admin_router)
-api.add_router("bookings/", booking_router)
+api.add_router("dispatch/", booking_router)
 api.add_router("marketplace/", marketplace_router)
 api.add_router("merchant/", merchant_router)
 api.add_router("wallet/", wallet_router)

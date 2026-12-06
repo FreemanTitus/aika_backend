@@ -283,7 +283,7 @@ def db_register_rider(
         )
 
     # Use add_local_offset=False if you want exact hub coordinates (e.g., 8.910800, 8.406600)
-    user_lat, user_lng = _regional_coordinates(coverage_area, add_local_offset=True)
+    user_lat, user_lng = _regional_coordinates(coverage_area, add_local_offset=False)
 
     guarantor_passport = _resolve_image_file(
         guarantor_passport_file,

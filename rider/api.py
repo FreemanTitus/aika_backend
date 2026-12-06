@@ -11,6 +11,8 @@ from .models import RiderProfile, RiderPaymentAccount, RiderWallet
 from marketplace.models import MarketplaceOrder
 from .schemas import RiderDashboardResponse, RiderStatusSchema, ActiveOrdersListSchema, RiderPreferencesSchema
 from order.models import Order
+from booking.models import RideBooking, SendPackage
+from booking.telemetry import track_on_complete, track_on_pickup
 from accounts.utils import JWTAuth
 from marketing.models import UserNotification
 from channels.layers import get_channel_layer
@@ -29,7 +31,18 @@ def _has_model_field(model, field_name: str) -> bool:
         return True
     except FieldDoesNotExist:
         return False
-    
+
+def _build_booking_region_filter(model_cls, rider_location_id: int, rider_hub_name: str) -> Q:
+    """
+    Matches bookings where the requesting user belongs to the rider's hub
+    or the pickup address contains the hub name (covers guest homepage bookings).
+    """
+    q = Q(user__base_location_id=rider_location_id)
+    if _has_model_field(model_cls, 'base_location'):
+        q |= Q(base_location_id=rider_location_id)
+    if rider_hub_name:
+        q |= Q(pickup_address__icontains=rider_hub_name)
+    return q
 
 def get_rider_wallet_stats(rider):
     """
@@ -72,42 +85,126 @@ def get_rider_dashboard(request):
         raise HttpError(403, 'Forbidden')
 
     try:
-        rider = RiderProfile.objects.select_related('user').get(user=user)
+        rider = RiderProfile.objects.select_related('user', 'user__base_location').get(user=user)
     except RiderProfile.DoesNotExist:
         raise HttpError(403, 'Forbidden: Rider profile not found')
-    
+
     wallet_stats = get_rider_wallet_stats(rider)
+    active_statuses = [
+        Order.OrderStatus.ASSIGNED,
+        Order.OrderStatus.IN_TRANSIT,
+    ]
 
-    # print("Wallet Stats", wallet_stats)
+    active_deliveries = []
 
-    # Standard synchronous database query & evaluation
-    active_deliveries = list(
+    # 1. Standard / Marketplace Logistics Orders
+    orders_qs = (
         Order.objects.filter(
-            assigned_rider=rider, 
-            status__in=[
-                Order.OrderStatus.ASSIGNED, 
-                Order.OrderStatus.IN_TRANSIT
-            ]
+            assigned_rider=rider,
+            status__in=active_statuses,
         )
-        .values(
-            'id', 
-            'delivery_address',
-            'status', 
-            'package_description', 
-            'marketplace_order_id',
-            'receiver_name',
-            'receiver_phone'
-        )
+        .order_by('-created_at')
     )
+    for order in orders_qs:
+        active_deliveries.append({
+            "id": order.id,
+            "booking_type": "order",
+            "order_reference": order.order_reference,
+            "marketplace_order_id": order.marketplace_order_id,
+            "sender_name": order.sender_name,
+            "customer_phone": getattr(order, 'sender_phone', '') or '',
+            "receiver_name": order.receiver_name,
+            "receiver_phone": order.receiver_phone,
+            "delivery_address": order.delivery_address,
+            "package_description": order.package_description or "Store Marketplace Item Pickup",
+            "delivery_fee": float(order.delivery_fee),
+            "is_cash_on_delivery": False,
+            "cod_amount": 0.0,
+            "status": order.status,
+            "created_at": order.created_at,
+        })
+
+    # 2. Direct Package Deliveries (SendPackage)
+    packages_qs = (
+        SendPackage.objects.filter(
+            assigned_rider=rider,
+            status__in=[
+                SendPackage.BookingStatus.ASSIGNED,
+                SendPackage.BookingStatus.IN_TRANSIT,
+            ],
+        )
+        .order_by('-created_at')
+    )
+    for pkg in packages_qs:
+        active_deliveries.append({
+            "id": pkg.id,
+            "booking_type": "package_delivery",
+            "order_reference": pkg.booking_reference,
+            "booking_reference": pkg.booking_reference,
+            "marketplace_order_id": None,
+            "sender_name": pkg.customer_name,
+            "customer_phone": pkg.customer_phone,
+            "receiver_name": pkg.receiver_name,
+            "receiver_phone": pkg.receiver_phone,
+            "delivery_address": pkg.dropoff_address,
+            "package_description": pkg.package_description or "Errand / Package Delivery",
+            "delivery_fee": float(pkg.fare_amount),
+            "is_cash_on_delivery": bool(pkg.is_cash_on_delivery),
+            "cod_amount": float(pkg.cod_amount or 0),
+            "status": pkg.status,
+            "created_at": pkg.created_at,
+        })
+
+    # 3. Passenger Bike Rides (RideBooking)
+    rides_qs = (
+        RideBooking.objects.filter(
+            assigned_rider=rider,
+            status__in=[
+                RideBooking.BookingStatus.ASSIGNED,
+                RideBooking.BookingStatus.IN_TRANSIT,
+            ],
+        )
+        .order_by('-created_at')
+    )
+    for ride in rides_qs:
+        active_deliveries.append({
+            "id": ride.id,
+            "booking_type": "ride",
+            "order_reference": ride.booking_reference,
+            "booking_reference": ride.booking_reference,
+            "marketplace_order_id": None,
+            "sender_name": ride.customer_name,
+            "customer_phone": ride.customer_phone,
+            "receiver_name": ride.customer_name,
+            "receiver_phone": ride.customer_phone,
+            "delivery_address": ride.dropoff_address,
+            "package_description": "Passenger Bike Ride",
+            "delivery_fee": float(ride.fare_amount),
+            "is_cash_on_delivery": False,
+            "cod_amount": 0.0,
+            "status": ride.status,
+            "created_at": ride.created_at,
+        })
+
+    active_deliveries.sort(key=lambda item: item["created_at"], reverse=True)
+    for item in active_deliveries:
+        item["created_at"] = item["created_at"].isoformat()
+
+    base_loc = getattr(user, 'base_location', None)
+    base_loc_id = getattr(user, 'base_location_id', None)
 
     return {
         "rider_name": rider.full_name,
         "status": rider.status,
         "rating": float(rider.rating),
         "is_vetted": bool(rider.is_vetted),
+        "base_location": str(base_loc.name) if base_loc else None,
+        "base_location_id": base_loc_id,
+        "latitude": float(rider.latitude) if getattr(rider, 'latitude', None) is not None else None,
+        "longitude": float(rider.longitude) if getattr(rider, 'longitude', None) is not None else None,
         "wallet": wallet_stats,
         "pending_tasks_count": len(active_deliveries),
-        "active_deliveries": active_deliveries
+        "active_deliveries": active_deliveries,
     }
 
 
@@ -160,10 +257,9 @@ def get_available_orders(request):
 
     rider_hub_name = str(rider_location.name).strip() if rider_location else ""
 
-    # 3. Restrict orders strictly to the rider's regional hub
+    # 3. Restrict logistics orders strictly to the rider's regional hub
     region_filter = Q(marketplace_order__vendor__user__base_location_id=rider_location_id)
 
-    # Direct logistics orders: check whether sender points to CustomUser or a Profile with .user
     sender_field = Order._meta.get_field('sender')
     sender_model = sender_field.related_model
     if _has_model_field(sender_model, 'base_location'):
@@ -179,7 +275,7 @@ def get_available_orders(request):
             pickup_address__icontains=rider_hub_name
         )
 
-    queryset = (
+    orders_qs = (
         Order.objects.select_related(
             'marketplace_order',
             'marketplace_order__vendor__user__base_location',
@@ -194,26 +290,100 @@ def get_available_orders(request):
         .order_by('-created_at')
     )
 
-    orders_list = []
+    combined_items = []
 
-    for order in queryset:
+    # A. Standard & Marketplace Logistics Orders
+    for order in orders_qs:
         m_id = order.marketplace_order_id if order.marketplace_order_id else "N/A"
-
-        orders_list.append({
+        combined_items.append({
             "id": order.id,
+            "booking_type": "order",
             "order_reference": order.order_reference,
             "marketplace_id": str(m_id),
             "sender_name": order.sender_name,
+            "customer_phone": getattr(order, 'sender_phone', '') or '',
             "pickup_address": order.pickup_address,
             "receiver_name": order.receiver_name,
+            "receiver_phone": getattr(order, 'receiver_phone', '') or '',
             "delivery_address": order.delivery_address,
             "package_description": order.package_description or "Standard Package",
             "delivery_fee": float(order.delivery_fee),
+            "is_cash_on_delivery": False,
+            "cod_amount": 0.0,
             "status": "pending",
-            "created_at": order.created_at
+            "created_at": order.created_at,
         })
 
-    return 200, {"status": "success", "active_orders": orders_list}
+    # B. Direct Package Delivery Bookings (SendPackage)
+    package_region_q = _build_booking_region_filter(SendPackage, rider_location_id, rider_hub_name)
+    packages_qs = (
+        SendPackage.objects.select_related('user')
+        .filter(
+            status=SendPackage.BookingStatus.PENDING,
+            assigned_rider__isnull=True,
+        )
+        .filter(package_region_q)
+        .distinct()
+        .order_by('-created_at')
+    )
+
+    for pkg in packages_qs:
+        combined_items.append({
+            "id": pkg.id,
+            "booking_type": "package_delivery",
+            "order_reference": pkg.booking_reference,
+            "marketplace_id": "N/A",
+            "sender_name": pkg.customer_name,
+            "customer_phone": pkg.customer_phone,
+            "pickup_address": pkg.pickup_address,
+            "receiver_name": pkg.receiver_name,
+            "receiver_phone": pkg.receiver_phone,
+            "delivery_address": pkg.dropoff_address,
+            "package_description": pkg.package_description or "Errand / Package Delivery",
+            "delivery_fee": float(pkg.fare_amount),
+            "is_cash_on_delivery": bool(pkg.is_cash_on_delivery),
+            "cod_amount": float(pkg.cod_amount or 0),
+            "status": pkg.status,
+            "created_at": pkg.created_at,
+        })
+
+    # C. Passenger Bike Ride Bookings (RideBooking)
+    ride_region_q = _build_booking_region_filter(RideBooking, rider_location_id, rider_hub_name)
+    rides_qs = (
+        RideBooking.objects.select_related('user')
+        .filter(
+            status=RideBooking.BookingStatus.PENDING,
+            assigned_rider__isnull=True,
+        )
+        .filter(ride_region_q)
+        .distinct()
+        .order_by('-created_at')
+    )
+
+    for ride in rides_qs:
+        combined_items.append({
+            "id": ride.id,
+            "booking_type": "ride",
+            "order_reference": ride.booking_reference,
+            "marketplace_id": "N/A",
+            "sender_name": ride.customer_name,
+            "customer_phone": ride.customer_phone,
+            "pickup_address": ride.pickup_address,
+            "receiver_name": ride.customer_name,
+            "receiver_phone": ride.customer_phone,
+            "delivery_address": ride.dropoff_address,
+            "package_description": "Passenger Bike Ride",
+            "delivery_fee": float(ride.fare_amount),
+            "is_cash_on_delivery": False,
+            "cod_amount": 0.0,
+            "status": ride.status,
+            "created_at": ride.created_at,
+        })
+
+    # Sort all available jobs newest-first
+    combined_items.sort(key=lambda x: x["created_at"], reverse=True)
+
+    return 200, {"status": "success", "active_orders": combined_items}
 
 # 1. Create a synchronous helper function for the transaction
 def assign_order_transaction(mkt_id: str, rider_id: str):
@@ -245,6 +415,43 @@ def assign_order_transaction(mkt_id: str, rider_id: str):
 
         return order
     
+def _assign_dispatch_booking(reference: str, rider: RiderProfile) -> str:
+    """
+    Atomically claims a pending SendPackage or RideBooking by its booking_reference.
+    Raises LookupError if no matching record exists in either table, or ValueError if already taken.
+    """
+    clean_ref = (reference or "").strip()
+
+    with transaction.atomic():
+        pkg = (
+            SendPackage.objects.select_for_update()
+            .filter(booking_reference=clean_ref)
+            .first()
+        )
+        if pkg:
+            if pkg.status != SendPackage.BookingStatus.PENDING or pkg.assigned_rider_id is not None:
+                raise ValueError("This package delivery has already been claimed or is no longer available.")
+            pkg.assigned_rider = rider
+            pkg.status = SendPackage.BookingStatus.ASSIGNED
+            pkg.save(update_fields=["assigned_rider", "status", "updated_at"])
+            return "package_delivery"
+
+        ride = (
+            RideBooking.objects.select_for_update()
+            .filter(booking_reference=clean_ref)
+            .first()
+        )
+        if ride:
+            if ride.status != RideBooking.BookingStatus.PENDING or ride.assigned_rider_id is not None:
+                raise ValueError("This ride request has already been claimed or is no longer available.")
+            ride.assigned_rider = rider
+            ride.status = RideBooking.BookingStatus.ASSIGNED
+            ride.save(update_fields=["assigned_rider", "status", "updated_at"])
+            return "ride"
+
+    raise LookupError("Booking not found.")
+
+
 @router.post("/accept-order/{marketplace_id}")
 def accept_order(request, marketplace_id: str):
     try:
@@ -255,70 +462,142 @@ def accept_order(request, marketplace_id: str):
     if not rider.is_vetted:
         raise HttpError(403, "Your account is pending vetting approval. You cannot accept delivery orders yet.")
 
+    # 1. Try claiming a standard or marketplace Order first
     try:
         assign_order_transaction(mkt_id=marketplace_id, rider_id=rider.id)
+        return {
+            "status": "success",
+            "booking_type": "order",
+            "message": "Order accepted successfully."
+        }
     except Order.DoesNotExist:
+        pass
+    except ValueError as e:
+        raise HttpError(400, str(e))
+
+    # 2. Fall back to SendPackage or RideBooking by 15-digit booking_reference
+    try:
+        booking_type = _assign_dispatch_booking(reference=marketplace_id, rider=rider)
+        label = "Bike ride" if booking_type == "ride" else "Package delivery"
+        return {
+            "status": "success",
+            "booking_type": booking_type,
+            "message": f"{label} accepted successfully."
+        }
+    except LookupError:
         raise HttpError(404, "This order is no longer available or does not exist.")
     except ValueError as e:
         raise HttpError(400, str(e))
 
-    return {
-        "status": "success",
-        "message": "Order accepted successfully."
-    }
+def _pickup_dispatch_booking(reference: str, rider: RiderProfile):
+    """
+    Transitions a SendPackage or RideBooking from ASSIGNED to IN_TRANSIT.
+    Returns (ref_code, customer_user, booking_kind) or None if reference is not found.
+    Raises ValueError if the booking is not in ASSIGNED status.
+    """
+    clean_ref = (reference or "").strip()
+    if not clean_ref:
+        return None
+
+    # Ensure rider.user is loaded so _resolve_coords doesn't trigger an extra query
+    if getattr(rider, "user_id", None) and "user" not in getattr(rider, "_state", object()).__dict__.get("fields_cache", {}):
+        rider = RiderProfile.objects.select_related("user").filter(pk=rider.pk).first() or rider
+
+    with transaction.atomic():
+        pkg = (
+            SendPackage.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .filter(booking_reference=clean_ref, assigned_rider=rider)
+            .first()
+        )
+        if pkg:
+            if pkg.status != SendPackage.BookingStatus.ASSIGNED:
+                raise ValueError("Package delivery must be assigned before it can be marked as picked up.")
+            pkg.status = SendPackage.BookingStatus.IN_TRANSIT
+            pkg.save(update_fields=["status", "updated_at"])
+            track_on_pickup(pkg, rider, "package", pkg.booking_reference)
+            return pkg.booking_reference, pkg.user, "package_delivery"
+
+    with transaction.atomic():
+        ride = (
+            RideBooking.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .filter(booking_reference=clean_ref, assigned_rider=rider)
+            .first()
+        )
+        if ride:
+            if ride.status != RideBooking.BookingStatus.ASSIGNED:
+                raise ValueError("Ride booking must be assigned before pickup can be confirmed.")
+            ride.status = RideBooking.BookingStatus.IN_TRANSIT
+            ride.save(update_fields=["status", "updated_at"])
+            track_on_pickup(ride, rider, "ride", ride.booking_reference)
+            return ride.booking_reference, ride.user, "ride"
+
+    return None
 
 @router.post("/order/pickup/{marketplace_id}")
 async def rider_mark_as_picked_up(request, marketplace_id: str):
     """
-    Triggered when the rider picks up the package from the vendor. Requires the order to
-    be PROCESSING and assigned to this rider, then (atomically, under a row lock) releases
-    the basket value into the vendor wallet and moves both orders to IN_TRANSIT.
+    Triggered when the rider picks up a marketplace order, package delivery, or ride.
+    For marketplace orders, atomically releases vendor wallet split and sets IN_TRANSIT.
     """
     try:
         rider = await RiderProfile.objects.aget(user=request.user)
     except RiderProfile.DoesNotExist:
         raise HttpError(404, "Rider profile not found.")
 
+    clean_id = (marketplace_id or "").strip()
+
     def _execute_pickup():
-        with transaction.atomic():
-            # One locked read: the lock serialises double taps and concurrent pickups.
-            order = (
-                MarketplaceOrder.objects.select_for_update(of=('self',))
-                .select_related('vendor', 'customer', 'customer__user', 'logistics_dispatch')
-                .filter(id=marketplace_id, logistics_dispatch__assigned_rider=rider)
-                .first()
-            )
-            if order is None:
-                raise MarketplaceOrder.DoesNotExist("Order not found or not assigned to you.")
+        # 1. Check MarketplaceOrder only when identifier is a plausible integer PK
+        if clean_id.isdigit() and len(clean_id) <= 10:
+            with transaction.atomic():
+                order = (
+                    MarketplaceOrder.objects.select_for_update(of=("self",))
+                    .select_related("vendor", "customer", "customer__user", "logistics_dispatch")
+                    .filter(id=int(clean_id), logistics_dispatch__assigned_rider=rider)
+                    .first()
+                )
+                if order is not None:
+                    if order.status != MarketplaceOrder.OrderStatus.PROCESSING:
+                        raise ValueError("Order must be in processing status before it can be picked up.")
 
-            if order.status != MarketplaceOrder.OrderStatus.PROCESSING:
-                raise ValueError("Order must be in processing status before it can be picked up.")
+                    if not process_order_revenue_split(order, force=False):
+                        raise ValueError("Failed to process vendor revenue split.")
 
-            if not process_order_revenue_split(order, force=False):
-                raise ValueError("Failed to process vendor revenue split.")
+                    order.status = MarketplaceOrder.OrderStatus.IN_TRANSIT
+                    order.save(update_fields=["status"])
 
-            order.status = MarketplaceOrder.OrderStatus.IN_TRANSIT
-            order.save(update_fields=['status'])
+                    dispatch = order.logistics_dispatch
+                    if dispatch:
+                        dispatch.status = Order.OrderStatus.IN_TRANSIT
+                        dispatch.save(update_fields=["status", "updated_at"])
 
-            dispatch = order.logistics_dispatch
-            if dispatch:
-                dispatch.status = Order.OrderStatus.IN_TRANSIT
-                dispatch.save(update_fields=['status', 'updated_at'])
+                    customer_user = order.customer.user if (order.customer and order.customer.user_id) else None
+                    return str(order.id), customer_user, "order"
 
-            customer_user = order.customer.user if (order.customer and order.customer.user_id) else None
-            return order.id, customer_user
+        # 2. Check SendPackage / RideBooking by booking_reference
+        dispatch_res = _pickup_dispatch_booking(clean_id, rider)
+        if dispatch_res is not None:
+            return dispatch_res
+
+        raise LookupError("Order or booking not found or not assigned to you.")
 
     try:
-        order_id_ref, customer_user = await sync_to_async(_execute_pickup, thread_sensitive=True)()
-    except MarketplaceOrder.DoesNotExist:
-        raise HttpError(404, "Order not found or not assigned to you.")
+        order_id_ref, customer_user, booking_kind = await sync_to_async(_execute_pickup, thread_sensitive=True)()
+    except LookupError:
+        raise HttpError(404, "Order or booking not found or not assigned to you.")
     except ValueError as e:
         raise HttpError(400, str(e))
 
     # --- Notifications run after the commit and can never fail the pickup ---
     try:
-        title = "Order On The Way!"
-        message = f"Your order #{order_id_ref} has been picked up by the rider and is now on the way!"
+        if booking_kind == "ride":
+            title = "Rider En Route to Pickup!"
+            message = f"Your bike rider is now on the way for ride #{order_id_ref}."
+        else:
+            title = "Order On The Way!"
+            message = f"Your order #{order_id_ref} has been picked up by the rider and is now on the way!"
 
         if customer_user:
             await UserNotification.objects.acreate(
@@ -338,91 +617,180 @@ async def rider_mark_as_picked_up(request, marketplace_id: str):
                     },
                 )
 
-            def _send_web_push():
-                # Blocking network call: must not run on the event loop.
-                from webpush import send_user_notification
-                send_user_notification(
-                    user=customer_user,
-                    payload={
-                        "head": title,
-                        "body": message,
-                        "icon": "/images/logo.png",
-                        "url": f"/customer/orders/{order_id_ref}",
-                    },
-                    ttl=1000,
-                )
+            if booking_kind == "order":
+                def _send_web_push():
+                    from webpush import send_user_notification
+                    send_user_notification(
+                        user=customer_user,
+                        payload={
+                            "head": title,
+                            "body": message,
+                            "icon": "/images/logo.png",
+                            "url": f"/customer/orders/{order_id_ref}",
+                        },
+                        ttl=1000,
+                    )
 
-            await sync_to_async(_send_web_push)()
+                await sync_to_async(_send_web_push)()
     except Exception:
-        logger.exception("Failed to dispatch customer transit notifications for order %s", order_id_ref)
+        logger.exception("Failed to dispatch transit notifications for %s", order_id_ref)
 
+    msg = (
+        "Ride pickup confirmed. Status transitioned to in_transit."
+        if booking_kind == "ride"
+        else "Package picked up successfully. Status transitioned to in_transit."
+    )
     return {
         "status": "success",
-        "message": "Package picked up successfully. Status transitioned to in_transit and vendor wallet credited."
+        "message": msg,
     }
+
+
+def _complete_dispatch_booking(reference: str, rider: RiderProfile, lat=None, lng=None):
+    """
+    Transitions a SendPackage or RideBooking from IN_TRANSIT to COMPLETED.
+    Returns (ref_code, customer_user, booking_kind) or None if reference is not found.
+    Raises ValueError if not currently IN_TRANSIT.
+    """
+    clean_ref = (reference or "").strip()
+    if not clean_ref:
+        return None
+
+    if getattr(rider, "user_id", None) and "user" not in getattr(rider, "_state", object()).__dict__.get("fields_cache", {}):
+        rider = RiderProfile.objects.select_related("user").filter(pk=rider.pk).first() or rider
+
+    with transaction.atomic():
+        pkg = (
+            SendPackage.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .filter(booking_reference=clean_ref, assigned_rider=rider)
+            .first()
+        )
+        if pkg:
+            if pkg.status != SendPackage.BookingStatus.IN_TRANSIT:
+                raise ValueError("Package delivery must be in transit before it can be completed.")
+            pkg.status = SendPackage.BookingStatus.COMPLETED
+            pkg.save(update_fields=["status", "updated_at"])
+            track_on_complete(pkg, rider, "package", pkg.booking_reference, lat=lat, lng=lng)
+            return pkg.booking_reference, pkg.user, "package_delivery"
+
+        ride = (
+            RideBooking.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .filter(booking_reference=clean_ref, assigned_rider=rider)
+            .first()
+        )
+        if ride:
+            if ride.status != RideBooking.BookingStatus.IN_TRANSIT:
+                raise ValueError("Ride must be in transit before it can be completed.")
+            ride.status = RideBooking.BookingStatus.COMPLETED
+            ride.save(update_fields=["status", "updated_at"])
+            track_on_complete(ride, rider, "ride", ride.booking_reference, lat=lat, lng=lng)
+            return ride.booking_reference, ride.user, "ride"
+
+    return None
 
 @router.post("/complete-delivery/{mkt_id}")
 async def complete_delivery(request, mkt_id: str):
     """
-    Rider marks the package as delivered (waybill -> DELIVERED). The marketplace order stays
-    IN_TRANSIT until the customer confirms receipt (it used to be written as 'delivered',
-    which is not a valid MarketplaceOrder status). Only a package that was actually picked
-    up (IN_TRANSIT) can be delivered, so the vendor payout at pickup cannot be bypassed.
+    Rider marks a marketplace waybill as DELIVERED (awaiting customer confirmation)
+    or marks a direct SendPackage / RideBooking as COMPLETED.
     """
     try:
         rider = await RiderProfile.objects.aget(user=request.user)
     except RiderProfile.DoesNotExist:
         raise HttpError(404, "Rider profile not found.")
 
+    rider_label = getattr(rider, "first_name", None) or getattr(request.user, "first_name", None) or "Rider"
+
     def _mark_delivered():
         with transaction.atomic():
             order = (
-                Order.objects.select_for_update(of=('self',))
-                .select_related('marketplace_order')
-                .get(
+                Order.objects.select_for_update(of=("self",))
+                .select_related("marketplace_order")
+                .filter(
                     marketplace_order_id=mkt_id,
                     assigned_rider=rider,
                     status=Order.OrderStatus.IN_TRANSIT,
                 )
+                .first()
             )
-            order.status = Order.OrderStatus.DELIVERED
-            order.save(update_fields=['status', 'updated_at'])
-            m_order = order.marketplace_order
-            return str(m_order.id), m_order.vendor_id
+            if order is not None:
+                order.status = Order.OrderStatus.DELIVERED
+                order.save(update_fields=["status", "updated_at"])
+                m_order = order.marketplace_order
+                track_on_complete(order, rider, "order", str(m_order.id))
+                return str(m_order.id), m_order.vendor_id, "order"
+
+        dispatch_res = _complete_dispatch_booking(mkt_id, rider)
+        if dispatch_res is not None:
+            ref_code, customer_user, booking_kind = dispatch_res
+            return ref_code, customer_user, booking_kind
+
+        raise LookupError("Order or booking not found, not assigned to you, or not in transit.")
 
     try:
-        order_id_ref, vendor_id = await sync_to_async(_mark_delivered, thread_sensitive=True)()
-    except Order.DoesNotExist:
-        raise HttpError(404, "Order not found, not assigned to you, or not picked up yet.")
+        order_id_ref, extra_ref, booking_kind = await sync_to_async(_mark_delivered, thread_sensitive=True)()
+    except LookupError:
+        raise HttpError(404, "Order or booking not found, not assigned to you, or not in transit.")
+    except ValueError as e:
+        raise HttpError(400, str(e))
 
     try:
         channel_layer = get_channel_layer()
         if channel_layer:
-            await channel_layer.group_send(
-                "admin_notifications",
-                {
-                    "type": "order_completed_alert",
-                    "payload": {
-                        "order_reference": order_id_ref,
-                        "message": f"Rider {rider.first_name} marked Order #{order_id_ref} as delivered. Awaiting customer confirmation.",
+            if booking_kind == "order":
+                await channel_layer.group_send(
+                    "admin_notifications",
+                    {
+                        "type": "order_completed_alert",
+                        "payload": {
+                            "order_reference": order_id_ref,
+                            "message": f"Rider {rider_label} marked Order #{order_id_ref} as delivered. Awaiting customer confirmation.",
+                        },
                     },
-                },
-            )
-            # Vendor dashboards listen on vendor_<MerchantProfile.id> (not the user id).
-            await channel_layer.group_send(
-                f"vendor_{vendor_id}",
-                {
-                    "type": "order_completed_alert",
-                    "payload": {
-                        "order_reference": order_id_ref,
-                        "message": f"Your order #{order_id_ref} has been delivered by the rider. Awaiting customer sign-off.",
+                )
+                await channel_layer.group_send(
+                    f"vendor_{extra_ref}",
+                    {
+                        "type": "order_completed_alert",
+                        "payload": {
+                            "order_reference": order_id_ref,
+                            "message": f"Your order #{order_id_ref} has been delivered by the rider. Awaiting customer sign-off.",
+                        },
                     },
-                },
-            )
+                )
+            else:
+                kind_label = "Ride" if booking_kind == "ride" else "Package delivery"
+                await channel_layer.group_send(
+                    "admin_notifications",
+                    {
+                        "type": "order_completed_alert",
+                        "payload": {
+                            "order_reference": order_id_ref,
+                            "message": f"Rider {rider_label} completed {kind_label} #{order_id_ref}.",
+                        },
+                    },
+                )
+                if extra_ref:
+                    await channel_layer.group_send(
+                        f"customer_{extra_ref.id}",
+                        {
+                            "type": "order_completed_alert",
+                            "payload": {
+                                "order_reference": order_id_ref,
+                                "message": f"Your {kind_label.lower()} #{order_id_ref} has been completed.",
+                            },
+                        },
+                    )
     except Exception:
-        logger.exception("Delivery broadcast failed for order %s", order_id_ref)
+        logger.exception("Delivery broadcast failed for %s", order_id_ref)
 
-    return {"status": "success", "message": "Delivery marked as delivered. Awaiting customer confirmation."}
+    if booking_kind == "order":
+        return {"status": "success", "message": "Delivery marked as delivered. Awaiting customer confirmation."}
+    if booking_kind == "ride":
+        return {"status": "success", "message": "Ride marked as completed."}
+    return {"status": "success", "message": "Package delivery marked as completed."}
 
 def _resolve_bank_account_name(account_number: str, bank_code: str) -> str:
     """Asks Paystack who owns the account. The client-supplied account_name is never trusted."""

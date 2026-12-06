@@ -101,8 +101,23 @@ class MerchantProfile(models.Model):
 
     is_approved = models.BooleanField(default=False, help_text="Admin approval for corporate/business accounts")
     is_active_store = models.BooleanField(default=True, help_text="If false, the store will not be visible in the marketplace or accept orders.")
+
     opening_time = models.TimeField(help_text="When the restaurant opens (e.g., 08:00:00)", default="00:00")
     closing_time = models.TimeField(help_text="When the restaurant closes (e.g., 22:00:00)", default="00:00")
+
+    # Estimated Delivery Time Windows
+    same_region_delivery_time = models.CharField(
+        max_length=50,
+        default="15 - 30 mins",
+        blank=True,
+        help_text="Estimated delivery time within the same region/city (e.g., '10 - 20 mins', '30 - 45 mins')."
+    )
+    inter_region_delivery_time = models.CharField(
+        max_length=50,
+        default="",
+        blank=True,
+        help_text="Estimated delivery time outside the vendor's region (e.g., '2 - 3 days', '4 - 5 days'). Not applicable to restaurants."
+    )
 
     is_subscribed = models.BooleanField(default=False)
     subscription_expires_at = models.DateTimeField(null=True, blank=True)
@@ -199,6 +214,21 @@ class MerchantProfile(models.Model):
         sub = self.active_subscription
         return bool(sub and sub.has_featured_placement)
 
+    @property
+    def supports_inter_region_delivery(self) -> bool:
+        """Restaurants only deliver within the same region."""
+        return self.business_type != self.BusinessType.RESTAURANT
+
+    def clean(self):
+        super().clean()
+        if (
+            self.business_type == self.BusinessType.RESTAURANT
+            and self.inter_region_delivery_time
+            and self.inter_region_delivery_time.strip()
+        ):
+            raise ValidationError({
+                "inter_region_delivery_time": "Restaurants can only set delivery times within the same region."
+            })
 
     def recalculate_ratings(self):
         """Recalculates aggregate star counts and average rating score."""
@@ -231,6 +261,10 @@ class MerchantProfile(models.Model):
         ])
 
     def save(self, *args, **kwargs):
+
+        if self.business_type == self.BusinessType.RESTAURANT:
+            self.inter_region_delivery_time = ""
+            
         trial_granted = False
         if self.is_approved:
             trial_granted = ensure_merchant_trial_on_approval(self, days=30)

@@ -208,6 +208,8 @@ def get_marketplace_vendors_api(
     for vendor in query_set:
         vendor_loc_id = vendor.user.base_location_id if (vendor.user and vendor.user.base_location) else None
         base_loc = str(vendor.user.base_location.name) if (vendor.user and vendor.user.base_location) else ''
+        b_type = str(vendor.business_type).lower().strip()
+        is_restaurant = b_type == 'restaurant'
 
         active_sub = getattr(vendor, 'vendorsubscription', None)
         has_valid_sub = bool(
@@ -236,6 +238,26 @@ def get_marketplace_vendors_api(
         hero_image_url = storefront.hero_image.url if (storefront and storefront.hero_image) else None
         store_slug = storefront.store_slug if storefront else None
 
+        same_region_time = (getattr(vendor, 'same_region_delivery_time', None) or '').strip() or '15 - 30 mins'
+        inter_region_time = (
+            None
+            if is_restaurant
+            else ((getattr(vendor, 'inter_region_delivery_time', None) or '').strip() or None)
+        )
+
+        is_same_region = (
+            customer_location_id is None
+            or vendor_loc_id is None
+            or int(customer_location_id) == int(vendor_loc_id)
+        )
+
+        if is_restaurant:
+            estimated_delivery = same_region_time
+        elif is_same_region:
+            estimated_delivery = same_region_time
+        else:
+            estimated_delivery = inter_region_time or same_region_time
+
         vendor_data = {
             "id": vendor.id,
             "company_name": vendor.company_name,
@@ -250,6 +272,10 @@ def get_marketplace_vendors_api(
             "is_currently_open": getattr(vendor, 'is_currently_open', True),
             "opening_time": vendor.opening_time.strftime("%H:%M") if vendor.opening_time else "08:00",
             "closing_time": vendor.closing_time.strftime("%H:%M") if vendor.closing_time else "22:00",
+            "same_region_delivery_time": same_region_time,
+            "inter_region_delivery_time": inter_region_time,
+            "supports_inter_region_delivery": not is_restaurant,
+            "estimated_delivery_time": estimated_delivery,
             "subscription_tier": plan_name,
             "subscription_price": plan_price,
             "is_on_trial": is_on_trial,
@@ -258,9 +284,7 @@ def get_marketplace_vendors_api(
             "store_slug": store_slug,
         }
 
-        b_type = str(vendor.business_type).lower().strip()
-
-        if b_type == 'restaurant':
+        if is_restaurant:
             if customer_location_id is None or vendor_loc_id == int(customer_location_id):
                 restaurants.append(vendor_data)
         elif b_type in ['ecommerce', 'e_commerce', 'general']:
@@ -575,11 +599,41 @@ def get_vendor_storefront_api(request, vendor_id: str, filters: StorefrontFilter
             "created_at": review.created_at.isoformat(),
         })
 
+    vendor_loc_id = (
+        vendor.user.base_location_id
+        if (vendor.user and vendor.user.base_location_id)
+        else None
+    )
     base_loc_name = (
         str(vendor.user.base_location.name)
         if (vendor.user and vendor.user.base_location)
         else ''
     )
+
+    b_type = str(vendor.business_type or '').strip().lower()
+    is_restaurant = b_type == 'restaurant'
+
+    same_region_time = (
+        (getattr(vendor, 'same_region_delivery_time', None) or '').strip()
+        or '15 - 30 mins'
+    )
+    inter_region_time = (
+        None
+        if is_restaurant
+        else ((getattr(vendor, 'inter_region_delivery_time', None) or '').strip() or None)
+    )
+
+    viewer_loc_id = getattr(viewer, 'base_location_id', None) if viewer else None
+    is_same_region = (
+        viewer_loc_id is None
+        or vendor_loc_id is None
+        or int(viewer_loc_id) == int(vendor_loc_id)
+    )
+
+    if is_restaurant or is_same_region:
+        estimated_delivery = same_region_time
+    else:
+        estimated_delivery = inter_region_time or same_region_time
 
     storefront_config, _ = StorefrontConfig.objects.get_or_create(profile=vendor)
 
@@ -588,6 +642,11 @@ def get_vendor_storefront_api(request, vendor_id: str, filters: StorefrontFilter
         "company_name": vendor.company_name,
         "business_type": vendor.business_type,
         "base_location": base_loc_name,
+        "base_location_id": vendor_loc_id,
+        "same_region_delivery_time": same_region_time,
+        "inter_region_delivery_time": inter_region_time,
+        "supports_inter_region_delivery": not is_restaurant,
+        "estimated_delivery_time": estimated_delivery,
         "rating": float(vendor.rating) if vendor.rating else 0.0,
         "review_count": vendor.review_count,
         "is_currently_open": getattr(vendor, 'is_currently_open', True),
@@ -609,7 +668,7 @@ def get_vendor_storefront_api(request, vendor_id: str, filters: StorefrontFilter
     # -------------------------------------------------------------------------
     # BRANCH A: E-COMMERCE RETAIL LOGIC
     # -------------------------------------------------------------------------
-    if vendor.business_type == 'e_commerce':
+    if b_type == 'e_commerce':
         resolved_cat = _resolve_product_category(getattr(filters, 'category', None))
         if resolved_cat:
             product_query = product_query.filter(category__iexact=resolved_cat)
@@ -740,7 +799,12 @@ def get_recommended_vendors(request, category: Optional[str] = None):
     high star ratings, and fulfillment reliability.
     """
     now = timezone.now()
-    
+    viewer_loc_id = (
+        request.user.base_location_id
+        if (request.user and request.user.is_authenticated and hasattr(request.user, "base_location_id"))
+        else None
+    )
+
     # Base query: Approved, active stores
     query = MerchantProfile.objects.filter(
         is_approved=True,
@@ -754,18 +818,18 @@ def get_recommended_vendors(request, category: Optional[str] = None):
         query = query.filter(business_type='e_commerce')
 
     recommended_list = []
-    
-    # Priority sorting: 
+
+    # Priority sorting:
     # 1. Active subscription where plan price >= ₦20,000
     # 2. Highest rating score
     # 3. Highest review count
     for vendor in query.order_by(
-        '-vendorsubscription__is_active', 
-        '-vendorsubscription__plan__price', 
-        '-rating', 
+        '-vendorsubscription__is_active',
+        '-vendorsubscription__plan__price',
+        '-rating',
         '-review_count'
     )[:10]:
-        
+
         # Check if subscription is valid and >= ₦20,000
         sub = getattr(vendor, 'vendorsubscription', None)
         is_premium_tier = False
@@ -773,9 +837,34 @@ def get_recommended_vendors(request, category: Optional[str] = None):
             if sub.plan and sub.plan.price >= 20000:
                 is_premium_tier = True
 
-        # Optional: Skip stores below a certain threshold if you want strictly high-tier recommendations
-        # if not is_premium_tier and vendor.rating < 4.0:
-        #     continue
+        vendor_loc_id = (
+            vendor.user.base_location_id
+            if (vendor.user and vendor.user.base_location_id)
+            else None
+        )
+        b_type = str(vendor.business_type or '').strip().lower()
+        is_restaurant = b_type == 'restaurant'
+
+        same_region_time = (
+            (getattr(vendor, 'same_region_delivery_time', None) or '').strip()
+            or '15 - 30 mins'
+        )
+        inter_region_time = (
+            None
+            if is_restaurant
+            else ((getattr(vendor, 'inter_region_delivery_time', None) or '').strip() or None)
+        )
+
+        is_same_region = (
+            viewer_loc_id is None
+            or vendor_loc_id is None
+            or int(viewer_loc_id) == int(vendor_loc_id)
+        )
+
+        if is_restaurant or is_same_region:
+            estimated_delivery = same_region_time
+        else:
+            estimated_delivery = inter_region_time or same_region_time
 
         recommended_list.append({
             "vendor_id": vendor.id,
@@ -785,6 +874,11 @@ def get_recommended_vendors(request, category: Optional[str] = None):
                 str(vendor.user.base_location.name)
                 if (vendor.user and vendor.user.base_location) else ''
             ),
+            "base_location_id": vendor_loc_id,
+            "same_region_delivery_time": same_region_time,
+            "inter_region_delivery_time": inter_region_time,
+            "supports_inter_region_delivery": not is_restaurant,
+            "estimated_delivery_time": estimated_delivery,
             "rating": float(vendor.rating) if vendor.rating else 0.0,
             "review_count": vendor.review_count,
             "is_premium_featured": is_premium_tier,

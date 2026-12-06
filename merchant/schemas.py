@@ -1,5 +1,5 @@
 from typing import List, Optional
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic import BaseModel, Field
 from datetime import datetime
 from ninja import Schema
@@ -129,6 +129,27 @@ class UpdateBusinessProfileInput(Schema):
     brand_bio: Optional[str] = None
     instagram_handle: Optional[str] = None
     twitter_handle: Optional[str] = None
+    same_region_delivery_time: Optional[str] = "15 - 30 mins"
+    inter_region_delivery_time: Optional[str] = None
+
+    @field_validator("same_region_delivery_time", "inter_region_delivery_time")
+    @classmethod
+    def clean_delivery_window(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_restaurant_delivery_scope(self):
+        if (
+            self.business_type == "restaurant"
+            and self.inter_region_delivery_time
+        ):
+            raise ValueError(
+                "Restaurants can only set delivery times within the same region."
+            )
+        return self
 
 class BusinessProfileResponse(Schema):
     """
@@ -154,6 +175,9 @@ class BusinessProfileResponse(Schema):
     hero_image: Optional[str] = None
     opening_time: str = ""
     closing_time: str = ""
+    same_region_delivery_time: str = "15 - 30 mins"
+    inter_region_delivery_time: Optional[str] = None
+    supports_inter_region_delivery: bool = True
 
 class SubCategoryDetail(Schema):
     id: int

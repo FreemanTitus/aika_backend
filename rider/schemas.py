@@ -25,14 +25,19 @@ class RiderStatusSchema(Schema):
 
 class ActiveOrderSchema(Schema):
     id: int
+    booking_type: str = "order"
     order_reference: str
     marketplace_id: str
     sender_name: str
+    customer_phone: Optional[str] = ""
     pickup_address: str
     receiver_name: str
+    receiver_phone: Optional[str] = ""
     delivery_address: str
     package_description: str
     delivery_fee: float
+    is_cash_on_delivery: bool = False
+    cod_amount: float = 0.0
     status: str
     created_at: datetime
 

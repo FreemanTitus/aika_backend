@@ -1327,16 +1327,14 @@ def merchant_profile_api(request):
         raise HttpError(403, "Access Denied: Restricted to registered corporate business merchant profiles.")
 
     try:
-        # Include 'user__base_location' in select_related to prevent async lazy loading errors
         profile = MerchantProfile.objects.select_related('user', 'user__base_location', 'storefront_config').get(user=user)
     except MerchantProfile.DoesNotExist:
         fallback_name = f"{user.email.split('@')[0].capitalize()} Venture"
         
-        profile = MerchantProfile.objects.acreate(
+        profile = MerchantProfile.objects.create(
             id=f"VEN-{generate_alphanumeric_id(8)}",
             user=user,
             company_name=fallback_name,
-            default_pickup_address='',
             business_type='other'
         )
         profile = MerchantProfile.objects.select_related('user', 'user__base_location', 'storefront_config').get(id=profile.id)
@@ -1349,6 +1347,7 @@ def merchant_profile_api(request):
 
     # Safely resolve base location string name
     base_loc_name = str(profile.user.base_location.name) if (profile.user and profile.user.base_location) else ""
+    is_restaurant = profile.business_type == "restaurant"
 
     return 200, {
         "id": profile.id,
@@ -1363,6 +1362,9 @@ def merchant_profile_api(request):
         "is_currently_open": getattr(profile, 'is_currently_open', False),
         "opening_time": profile.opening_time.strftime("%H:%M") if profile.opening_time else "00:00",
         "closing_time": profile.closing_time.strftime("%H:%M") if profile.closing_time else "00:00",
+        "same_region_delivery_time": profile.same_region_delivery_time or "15 - 30 mins",
+        "inter_region_delivery_time": None if is_restaurant else (profile.inter_region_delivery_time or None),
+        "supports_inter_region_delivery": not is_restaurant,
         "latitude": float(profile.user.latitude) if profile.user.latitude else None,
         "longitude": float(profile.user.longitude) if profile.user.longitude else None,
         "store_slug": getattr(config, 'store_slug', None),
@@ -1393,11 +1395,24 @@ def _sync_atomic_profile_writer(user, input_data, hero_image, profile_instance):
         except ValueError as time_err:
             raise HttpError(400, str(time_err))
 
+        business_type = (input_data.business_type or "").strip().lower()
+        same_region_time = (
+            getattr(input_data, "same_region_delivery_time", None) or ""
+        ).strip() or "15 - 30 mins"
+
+        if business_type == "restaurant":
+            # Restaurants only deliver within the same region
+            inter_region_time = ""
+        else:
+            inter_region_time = (
+                getattr(input_data, "inter_region_delivery_time", None) or ""
+            ).strip()
+
         user.latitude = input_data.latitude
         user.longitude = input_data.longitude
         user.street_address = input_data.street_address.strip() if input_data.street_address else None
         user.phone_number = input_data.phone_number.strip() if input_data.phone_number else None
-        
+
         # --- Robust Base Location ID Assignment ---
         if input_data.base_location:
             try:
@@ -1412,9 +1427,11 @@ def _sync_atomic_profile_writer(user, input_data, hero_image, profile_instance):
 
         # --- Update MerchantProfile ---
         profile_instance.company_name = input_data.company_name.strip()
-        profile_instance.business_type = input_data.business_type.strip().lower()
+        profile_instance.business_type = business_type
         profile_instance.opening_time = open_time
         profile_instance.closing_time = close_time
+        profile_instance.same_region_delivery_time = same_region_time
+        profile_instance.inter_region_delivery_time = inter_region_time
 
         sub_cat = getattr(input_data, 'ecommerce_sub_category', None)
         profile_instance.ecommerce_sub_category = sub_cat.strip() if (sub_cat and sub_cat.strip()) else None
@@ -1422,10 +1439,10 @@ def _sync_atomic_profile_writer(user, input_data, hero_image, profile_instance):
 
         # --- Update StorefrontConfig ---
         store_config, _ = StorefrontConfig.objects.get_or_create(profile=profile_instance)
-        
+
         store_config.tagline = (input_data.tagline or '').strip()
         store_config.brand_bio = (input_data.brand_bio or '').strip()
-        
+
         if input_data.instagram_handle:
             store_config.instagram_handle = input_data.instagram_handle.strip().split('/')[-1].replace('@', '')
         if input_data.twitter_handle:
@@ -1437,11 +1454,11 @@ def _sync_atomic_profile_writer(user, input_data, hero_image, profile_instance):
         store_config.save()
 
         return profile_instance
-      
+
 @router.post("/dashboard/profile/update", response={200: BusinessProfileResponse})
 def update_profile_api(
-    request, 
-    data: UpdateBusinessProfileInput = Form(...), 
+    request,
+    data: UpdateBusinessProfileInput = Form(...),
     hero_image: Optional[UploadedFile] = File(None)
 ):
     """
@@ -1473,6 +1490,8 @@ def update_profile_api(
         )
     except HttpError as gateway_err:
         raise gateway_err
+    except ValueError as val_err:
+        raise HttpError(400, str(val_err))
     except Exception as e:
         logger.exception("Persistence layer transaction processing broken.")
         raise HttpError(500, f"An exception occurred inside the transaction loop: {str(e)}")
@@ -1491,6 +1510,8 @@ def update_profile_api(
         except CoverageArea.DoesNotExist:
             pass
 
+    is_restaurant = complete_profile.business_type == "restaurant"
+
     return 200, {
         "id": complete_profile.id,
         "company_name": complete_profile.company_name,
@@ -1498,11 +1519,15 @@ def update_profile_api(
         "ecommerce_sub_category": complete_profile.ecommerce_sub_category,
         "phone_number": complete_profile.user.phone_number,
         "street_address": complete_profile.user.street_address if complete_profile.user.street_address else None,
-        "base_location": user.base_location_id,
+        "base_location": complete_profile.user.base_location_id,
+        "base_location_name": base_loc_name or None,
         "is_approved": complete_profile.is_approved,
         "is_currently_open": getattr(complete_profile, 'is_currently_open', False),
         "opening_time": complete_profile.opening_time.strftime("%H:%M") if complete_profile.opening_time else "00:00",
         "closing_time": complete_profile.closing_time.strftime("%H:%M") if complete_profile.closing_time else "00:00",
+        "same_region_delivery_time": complete_profile.same_region_delivery_time or "15 - 30 mins",
+        "inter_region_delivery_time": None if is_restaurant else (complete_profile.inter_region_delivery_time or None),
+        "supports_inter_region_delivery": not is_restaurant,
         "latitude": float(complete_profile.user.latitude) if complete_profile.user.latitude else None,
         "longitude": float(complete_profile.user.longitude) if complete_profile.user.longitude else None,
         "store_slug": getattr(config, 'store_slug', None),

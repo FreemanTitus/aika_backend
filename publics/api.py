@@ -149,6 +149,41 @@ def get_vapid_public_key(request):
         raise HttpError(503, "Push notifications are not configured.")
     return {"public_key": key}
 
+def _resolve_delivery_fields(vendor, customer_location_id: Optional[int] = None):
+    b_type = str(getattr(vendor, "business_type", "") or "").strip().lower()
+    is_restaurant = b_type == "restaurant"
+    vendor_loc_id = (
+        vendor.user.base_location_id
+        if (getattr(vendor, "user", None) and vendor.user.base_location_id)
+        else None
+    )
+    same_region_time = (
+        (getattr(vendor, "same_region_delivery_time", None) or "").strip()
+        or "15 - 30 mins"
+    )
+    inter_region_time = (
+        None
+        if is_restaurant
+        else ((getattr(vendor, "inter_region_delivery_time", None) or "").strip() or None)
+    )
+    is_same_region = (
+        customer_location_id is None
+        or vendor_loc_id is None
+        or int(customer_location_id) == int(vendor_loc_id)
+    )
+    if is_restaurant or is_same_region:
+        estimated_delivery = same_region_time
+    else:
+        estimated_delivery = inter_region_time or same_region_time
+
+    return {
+        "vendor_location_id": vendor_loc_id,
+        "same_region_delivery_time": same_region_time,
+        "inter_region_delivery_time": inter_region_time,
+        "supports_inter_region_delivery": not is_restaurant,
+        "estimated_delivery_time": estimated_delivery,
+    }
+
 
 def _build_home_feed(customer_location_id: Optional[int] = None):
     now = timezone.now()
@@ -197,7 +232,7 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
         )
         .exclude(image="")
         .exclude(image__isnull=True)
-        .select_related("vendor", "vendor__storefront_config", "sub_category")
+        .select_related("vendor", "vendor__user", "vendor__storefront_config", "sub_category")
         .order_by("-bonanza_mode", "-vendor__rating", "name")[:24]
     )
 
@@ -243,6 +278,8 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
         seen_categories[cat_key] = cat_label
 
         storefront = getattr(product.vendor, "storefront_config", None)
+        delivery_info = _resolve_delivery_fields(product.vendor, customer_location_id=customer_location_id)
+
         meals.append({
             "id": product.id,
             "name": product.name,
@@ -258,6 +295,10 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             "vendor_slug": storefront.store_slug if storefront else None,
             "vendor_rating": float(product.vendor.rating or 0),
             "prep_minutes": 25,
+            "same_region_delivery_time": delivery_info["same_region_delivery_time"],
+            "inter_region_delivery_time": delivery_info["inter_region_delivery_time"],
+            "supports_inter_region_delivery": delivery_info["supports_inter_region_delivery"],
+            "estimated_delivery_time": delivery_info["estimated_delivery_time"],
         })
 
     restaurants = []
@@ -268,6 +309,8 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             custom_cover = storefront.hero_image.url
         else:
             custom_cover = fallback_cover_by_vendor.get(vendor.id)
+
+        delivery_info = _resolve_delivery_fields(vendor, customer_location_id=customer_location_id)
 
         restaurants.append({
             "id": vendor.id,
@@ -281,6 +324,10 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             "tags": categories_by_vendor.get(vendor.id, [])[:3],
             "prep_minutes": 25,
             "delivery_fee": fare,
+            "same_region_delivery_time": delivery_info["same_region_delivery_time"],
+            "inter_region_delivery_time": delivery_info["inter_region_delivery_time"],
+            "supports_inter_region_delivery": delivery_info["supports_inter_region_delivery"],
+            "estimated_delivery_time": delivery_info["estimated_delivery_time"],
             "badge": badge(vendor),
             "location_name": (
                 str(vendor.user.base_location.name)
@@ -332,7 +379,7 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
         )
         .exclude(image="")
         .exclude(image__isnull=True)
-        .select_related("vendor", "vendor__storefront_config", "sub_category")
+        .select_related("vendor", "vendor__user", "vendor__storefront_config", "sub_category")
         .order_by("-bonanza_mode", "-vendor__rating", "name")[:24]
     )
 
@@ -352,6 +399,8 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
         seen_product_categories[cat_key] = cat_label
 
         storefront = getattr(product.vendor, "storefront_config", None)
+        delivery_info = _resolve_delivery_fields(product.vendor, customer_location_id=customer_location_id)
+
         featured_products.append({
             "id": product.id,
             "name": product.name,
@@ -367,6 +416,10 @@ def _build_home_feed(customer_location_id: Optional[int] = None):
             "vendor_name": product.vendor.company_name,
             "vendor_slug": storefront.store_slug if storefront else None,
             "vendor_rating": float(product.vendor.rating or 0),
+            "same_region_delivery_time": delivery_info["same_region_delivery_time"],
+            "inter_region_delivery_time": delivery_info["inter_region_delivery_time"],
+            "supports_inter_region_delivery": delivery_info["supports_inter_region_delivery"],
+            "estimated_delivery_time": delivery_info["estimated_delivery_time"],
         })
 
     return {

@@ -2,6 +2,7 @@ import logging
 from urllib.parse import parse_qs
 
 from channels.db import database_sync_to_async
+from django.db import close_old_connections
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
@@ -13,10 +14,13 @@ logger = logging.getLogger(__name__)
 
 
 @database_sync_to_async
-def get_user_from_token(token_string):
-    # verify_jwt_token checks signature, exp, is_active and token_version
-    return verify_jwt_token(token_string)
-
+def get_user_from_token(token_string: str):
+    close_old_connections()
+    try:
+        return verify_jwt_token(token_string)
+    finally:
+        # Force close the connection in this ASGI worker thread so it doesn't leak
+        close_old_connections()
 
 class TokenAuthMiddleware:
     """

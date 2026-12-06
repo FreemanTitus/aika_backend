@@ -11,7 +11,7 @@ from ninja.pagination import paginate, PageNumberPagination
 from ninja.errors import HttpError
 from django.db import transaction
 # Core models and updated Pydantic schemas
-from typing import List
+from typing import List, Optional
 from itertools import chain
 from order.models import Order, UserCartItem
 from .models import IndividualProfile, CustomerWallet, Referral
@@ -22,10 +22,11 @@ from merchant.models import MerchantProfile, MerchantReview
 from .schemas import (
     CoordinateUpdatePayload, MarketplaceOrderSchema, UnifiedBookingSchema,
     UserProfileOut, UserProfileUpdate, SubmitMerchantReviewSchema, CartItemInput,
-    CartSyncPayload, ReferralResponseSchema
+    CartSyncPayload, ReferralResponseSchema, BookingsListResponse
 )
 from rider.models import RiderWallet, RiderTransactionLedger
 from booking.models import RideBooking, SendPackage
+from booking.services import BookingService
 from marketplace.models import MarketplaceOrder
 from audit.models import SystemAuditLog, OrderDisputeRefund
 from audit.schemas import CustomerDisputeCreateSchema, CustomerDisputeOut
@@ -325,40 +326,23 @@ def list_customer_orders(request):
         'logistics_dispatch__assigned_rider'
     ).order_by('-created_at')
 
-@router.get("/bookings-list", response=List[UnifiedBookingSchema])
-def list_customer_bookings(request):
-    if request.user.role != 'individual':
+@router.get("/bookings-list", response={200: BookingsListResponse})
+def list_customer_bookings(request, booking_type: Optional[str] = None):
+    """
+    Returns the authenticated individual customer's recent rides and package deliveries.
+    """
+    if getattr(request.user, "role", None) != "individual":
         raise HttpError(403, "Access restricted.")
 
-    user = request.user
-
-    # Fetch querysets directly as lists synchronously
-    rides = list(
-        RideBooking.objects.filter(user=user).values(
-            'booking_reference', 'status', 'fare_amount', 'pickup_address', 'dropoff_address', 'created_at'
-        )
+    bookings = BookingService.list_user_bookings(
+        user=request.user,
+        booking_type=booking_type,
     )
-    for r in rides:
-        r['booking_type'] = 'ride'
-        r['receiver_name'] = None
-        r['package_description'] = None
-
-    packages = list(
-        SendPackage.objects.filter(user=user).values(
-            'booking_reference', 'status', 'fare_amount', 'pickup_address', 'dropoff_address', 'receiver_name', 'package_description', 'created_at'
-        )
-    )
-    for p in packages:
-        p['booking_type'] = 'package'
-
-    # Merge and sort descending by creation date
-    all_bookings = sorted(
-        chain(rides, packages), 
-        key=lambda x: x['created_at'], 
-        reverse=True
-    )
-
-    return all_bookings
+    return 200, {
+        "status": "success",
+        "count": len(bookings),
+        "data": bookings,
+    }
 
 @router.post("/profile/update-coordinates")
 def update_user_coordinates_api(request, data: CoordinateUpdatePayload):
