@@ -337,22 +337,21 @@ MEDIA_ROOT = BASE_DIR / 'media'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-EMAIL_PORT = config("EMAIL_PORT", default=465, cast=int)
+_mail_port = config("EMAIL_PORT", default=465, cast=int)
 
 MAILERS = {
     "default": {
         "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
         "OPTIONS": {
             "host": config("EMAIL_HOST", default="lcukvjueu.truehost-cloud.ng"),
-            "port": EMAIL_PORT,
-            "use_ssl": EMAIL_PORT == 465,
-            "use_tls": EMAIL_PORT == 587,
+            "port": _mail_port,
+            "use_ssl": _mail_port == 465,
+            "use_tls": _mail_port == 587,
             "username": config("EMAIL_HOST_USER"),
             "password": config("EMAIL_HOST_PASSWORD"),
         },
     },
 }
-
 # Default sender address used across all outgoing platform emails
 DEFAULT_FROM_EMAIL = 'Aika <welcome@useaika.ng>'
 SERVER_EMAIL = ""
