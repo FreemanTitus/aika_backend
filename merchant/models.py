@@ -67,6 +67,7 @@ class MerchantProfile(models.Model):
         validators=[cac_validator],
         default="",
         blank=True,
+        null=True,
         help_text="Nigerian CAC registration number (RC, BN, IT, LP, or LLP).",
     )
     # PAYSTACK SPLIT PAYMENTS

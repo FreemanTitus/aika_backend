@@ -220,7 +220,7 @@ def db_register_business(data, hashed_password):
         )
 
     is_cac = bool(getattr(data, "is_cac_registered", False))
-    raw_cac = getattr(data, "cac_reg_number", None)
+    raw_cac = (getattr(data, "cac_reg_number", None) or "")
     cac_number = (
         str(raw_cac).strip().upper()[:15] or None
         if is_cac and raw_cac
